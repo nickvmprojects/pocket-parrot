@@ -20,6 +20,9 @@ object Prefs {
     fun saveBubble(c: Context, right: Boolean, y: Int) =
         sp(c).edit().putBoolean("bubble_right", right).putInt("bubble_y", y).apply()
 
+    fun speechEngine(c: Context): String = sp(c).getString("speech_engine", "").orEmpty()
+    fun setSpeechEngine(c: Context, v: String) = sp(c).edit().putString("speech_engine", v).apply()
+
     fun asked(c: Context, permission: String) = sp(c).getBoolean("asked_$permission", false)
     fun setAsked(c: Context, permission: String) = sp(c).edit().putBoolean("asked_$permission", true).apply()
 }

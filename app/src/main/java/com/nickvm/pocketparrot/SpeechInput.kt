@@ -13,8 +13,9 @@ import android.speech.SpeechRecognizer
  * Wraps Android's SpeechRecognizer for tap-to-start / tap-to-stop English input.
  * Must be used from the main thread (all callbacks arrive there too).
  *
- * Prefers the on-device recognizer. If the on-device engine reports that English (Canada)
- * isn't available, it silently falls back to the standard Google recognizer.
+ * Tries engines in order: on-device en-CA → Google (online allowed) en-CA → Google en-US.
+ * If an engine reports a language error (12/13/14) it moves to the next one and remembers
+ * the one that works, so later taps go straight to it.
  */
 class SpeechInput(private val context: Context, private val callback: Callback) {
 
@@ -27,22 +28,32 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     private val main = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
-    private var useOnDevice = SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+    private data class Engine(val onDevice: Boolean, val language: String, val preferOffline: Boolean, val label: String)
+
+    private val engines: List<Engine> = listOfNotNull(
+        if (SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+            Engine(onDevice = true, language = "en-CA", preferOffline = true, label = "on-device en-CA")
+        } else null,
+        Engine(onDevice = false, language = "en-CA", preferOffline = false, label = "Google en-CA"),
+        Engine(onDevice = false, language = "en-US", preferOffline = false, label = "Google en-US"),
+    )
+    private var engineIndex = engines.indexOfFirst { it.label == Prefs.speechEngine(context) }.coerceAtLeast(0)
+    private val engine get() = engines[engineIndex]
     private var active = false
     private var stopRequested = false
     private var lastPartial = ""
 
-    val engineName: String get() = if (useOnDevice) "on-device" else "Google"
+    val engineName: String get() = engine.label
 
     fun start() {
         lastPartial = ""
         stopRequested = false
         destroyRecognizer()
-        if (!useOnDevice && !SpeechRecognizer.isRecognitionAvailable(context)) {
+        if (!engine.onDevice && !SpeechRecognizer.isRecognitionAvailable(context)) {
             callback.onSpeechError(-1, "No speech recognizer found on this phone")
             return
         }
-        val r = if (useOnDevice) {
+        val r = if (engine.onDevice) {
             SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         } else {
             SpeechRecognizer.createSpeechRecognizer(context)
@@ -73,10 +84,10 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     private fun buildIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-CA")
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, engine.language)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, engine.preferOffline)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
         // Ask for very long silences so the user decides when to stop (tap again).
         // Recognizers may ignore these; partial results are kept as a safety net.
@@ -118,11 +129,17 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
         override fun onError(error: Int) {
             if (!active) return
-            // On-device engine without the English (Canada) pack: switch to the standard recognizer once.
-            if (useOnDevice && error in LANGUAGE_ERRORS && lastPartial.isEmpty() && !stopRequested) {
-                useOnDevice = false
+            // This engine lacks the language: switch to the next engine and remember it.
+            if (error in LANGUAGE_ERRORS && lastPartial.isEmpty() && engineIndex < engines.size - 1) {
+                engineIndex++
+                Prefs.setSpeechEngine(context, engine.label)
                 active = false
-                main.post { start() }
+                if (!stopRequested) {
+                    main.post { start() } // keep listening on the next engine
+                } else {
+                    main.post { destroyRecognizer() }
+                    callback.onSpeechError(error, "Switched speech engine to ${engine.label}. Tap and try again.")
+                }
                 return
             }
             active = false
@@ -131,7 +148,7 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
                 // Keep what we heard rather than losing it.
                 callback.onFinalText(lastPartial, endedEarly = !stopRequested)
             } else {
-                callback.onSpeechError(error, describe(error))
+                callback.onSpeechError(error, describe(error) + " [${engine.label}]")
             }
         }
     }
