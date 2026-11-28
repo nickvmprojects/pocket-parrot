@@ -4,23 +4,32 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import java.io.File
 import java.util.Locale
 
 /**
- * Speaks Canadian French with Android TextToSpeech.
- * Requests transient audio focus WITH ducking, so music/video dips instead of pausing.
+ * Speaks Canadian French.
+ *
+ * Android 17 only lets apps with a "while-in-use" foreground service play audio in the background.
+ * The TTS engine (Google's app) has no such service, so if it plays the sound itself, you hear nothing.
+ * We therefore have it render the speech to a WAV file and play that file from OUR process
+ * (MediaPlayer), which runs inside our mediaPlayback foreground service.
+ *
+ * We take transient audio focus WITH ducking, so music/video dips instead of pausing.
  */
 class Speaker(context: Context, private val listener: Listener) {
 
     interface Listener {
         fun onSpeechStart()
         fun onSpeechDone()
+        fun onSpeechFailed(message: String) {}
     }
 
     private val app = context.applicationContext
@@ -42,6 +51,9 @@ class Speaker(context: Context, private val listener: Listener) {
     private var initError: String? = null
     private var pending: String? = null
     private var speaking = false
+    private var currentId: String? = null
+    private var player: MediaPlayer? = null
+    private val wavFile = File(app.cacheDir, "pocket-parrot-say.wav")
 
     val isSpeaking: Boolean get() = speaking || pending != null
 
@@ -57,7 +69,7 @@ class Speaker(context: Context, private val listener: Listener) {
             failInit("French (Canada) voice not installed")
             return
         }
-        // Prefer an installed, offline fr-CA voice (faster start, works without data).
+        // Prefer an installed, offline fr-CA voice (faster, works without data).
         runCatching {
             tts.voices
                 ?.filter {
@@ -67,29 +79,26 @@ class Speaker(context: Context, private val listener: Listener) {
                 ?.maxByOrNull { it.quality }
                 ?.let { tts.setVoice(it) }
         }
-        tts.setAudioAttributes(attributes)
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {
-                main.post { listener.onSpeechStart() }
-            }
+            override fun onStart(utteranceId: String?) {}
 
             override fun onDone(utteranceId: String?) {
-                main.post { finish() }
+                main.post { if (utteranceId == currentId) play() }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                main.post { finish() }
+                main.post { if (utteranceId == currentId) fail("Couldn't create the French audio") }
             }
 
-            override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                main.post { finish() }
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                main.post { if (utteranceId == currentId) fail("Couldn't create the French audio (TTS error $errorCode)") }
             }
         })
         ready = true
         pending?.let {
             pending = null
-            speak(it)
+            speak(it)?.let { err -> listener.onSpeechFailed(err) }
         }
     }
 
@@ -97,37 +106,80 @@ class Speaker(context: Context, private val listener: Listener) {
         initError = message
         if (pending != null) {
             pending = null
+            listener.onSpeechFailed(message)
             listener.onSpeechDone()
         }
     }
 
-    /** Returns an error message, or null if speech started (or is queued until TTS is ready). */
+    /** Returns an error message, or null if speech is on its way (or queued until TTS is ready). */
     fun speak(text: String): String? {
         initError?.let { return it }
         if (!ready) {
             pending = text
             return null
         }
+        stopPlayback()
         val granted = audioManager.requestAudioFocus(focusRequest)
         if (granted == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
             return "Audio is busy (couldn't get audio focus)"
         }
         speaking = true
-        val r = tts.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), "pp-" + SystemClock.uptimeMillis())
+        val id = "pp-" + SystemClock.uptimeMillis()
+        currentId = id
+        wavFile.delete()
+        val r = tts.synthesizeToFile(text, Bundle(), wavFile, id)
         if (r != TextToSpeech.SUCCESS) {
+            currentId = null
             finish()
-            return "Couldn't speak the French text"
+            return "Couldn't create the French audio"
         }
         return null
     }
 
+    private fun play() {
+        if (!speaking) return
+        val mp = MediaPlayer()
+        player = mp
+        try {
+            mp.setAudioAttributes(attributes)
+            mp.setDataSource(wavFile.path)
+            mp.setOnPreparedListener {
+                if (player === it) {
+                    it.start()
+                    listener.onSpeechStart()
+                }
+            }
+            mp.setOnCompletionListener { if (player === it) finish() }
+            mp.setOnErrorListener { p, what, extra ->
+                if (player === p) fail("Audio playback error ($what/$extra)")
+                true
+            }
+            mp.prepareAsync()
+        } catch (e: Exception) {
+            fail("Audio playback error (${e.javaClass.simpleName})")
+        }
+    }
+
+    private fun fail(message: String) {
+        finish()
+        listener.onSpeechFailed(message)
+    }
+
+    private fun stopPlayback() {
+        player?.let { runCatching { it.stop() }; it.release() }
+        player = null
+    }
+
     fun stop() {
         pending = null
-        if (speaking) tts.stop()
+        if (currentId != null) runCatching { tts.stop() }
+        currentId = null
         finish()
     }
 
     private fun finish() {
+        stopPlayback()
+        currentId = null
         if (!speaking) return
         speaking = false
         audioManager.abandonAudioFocusRequest(focusRequest)

@@ -435,6 +435,12 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         if (state == BubbleState.SPEAKING) setState(BubbleState.IDLE)
     }
 
+    override fun onSpeechFailed(message: String) {
+        if (state == BubbleState.SPEAKING) setState(BubbleState.IDLE)
+        val french = lastFrench ?: return
+        showCard(lastEnglish, "$french\n⚠ $message", timingLine(null), error = false)
+    }
+
     private fun timingLine(speechStartMs: Long?): String {
         if (!Prefs.showTimings(this)) return ""
         val speechPart = when {

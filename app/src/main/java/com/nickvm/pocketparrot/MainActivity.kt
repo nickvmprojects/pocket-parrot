@@ -180,6 +180,9 @@ class MainActivity : Activity(), Speaker.Listener {
 
     override fun onSpeechStart() = Unit
     override fun onSpeechDone() = Unit
+    override fun onSpeechFailed(message: String) {
+        testResult.append("\n⚠ $message")
+    }
 
     // ---------------------------------------------------------------- permissions
 
