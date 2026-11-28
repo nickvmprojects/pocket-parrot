@@ -38,14 +38,24 @@ object Translator {
 
     private fun translate(apiKey: String, english: String): String {
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
+        return try {
+            request(apiKey, english, withTemperature = true)
+        } catch (e: TemperatureRejected) {
+            // Some models don't accept a temperature setting; retry once without it.
+            request(apiKey, english, withTemperature = false)
+        }
+    }
 
-        val body = JSONObject()
+    private class TemperatureRejected : Exception()
+
+    private fun request(apiKey: String, english: String, withTemperature: Boolean): String {
+        val json = JSONObject()
             .put("model", MODEL)
             .put("max_tokens", 300)
-            .put("temperature", 0.2)
             .put("system", SYSTEM_PROMPT)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", english)))
-            .toString()
+        if (withTemperature) json.put("temperature", 0.2)
+        val body = json.toString()
 
         val conn = URL(ENDPOINT).openConnection() as HttpURLConnection
         val code: Int
@@ -73,6 +83,9 @@ object Translator {
         if (code !in 200..299) {
             val apiMsg = runCatching { JSONObject(text).getJSONObject("error").getString("message") }
                 .getOrDefault("")
+            if (code == 400 && withTemperature && apiMsg.contains("temperature", ignoreCase = true)) {
+                throw TemperatureRejected()
+            }
             throw TranslationException(
                 when {
                     code == 401 -> "API key rejected (401). Check the key in the app."
