@@ -1,0 +1,25 @@
+package com.nickvm.pocketparrot
+
+import android.content.Context
+
+/** App-private settings. The API key lives only here (never logged, never backed up). */
+object Prefs {
+    private fun sp(c: Context) = c.getSharedPreferences("pocket_parrot", Context.MODE_PRIVATE)
+
+    fun apiKey(c: Context): String = sp(c).getString("api_key", "").orEmpty().trim()
+    fun setApiKey(c: Context, v: String) = sp(c).edit().putString("api_key", v.trim()).apply()
+
+    fun textOnly(c: Context) = sp(c).getBoolean("text_only", false)
+    fun setTextOnly(c: Context, v: Boolean) = sp(c).edit().putBoolean("text_only", v).apply()
+
+    fun showTimings(c: Context) = sp(c).getBoolean("show_timings", false)
+    fun setShowTimings(c: Context, v: Boolean) = sp(c).edit().putBoolean("show_timings", v).apply()
+
+    fun bubbleRight(c: Context) = sp(c).getBoolean("bubble_right", true)
+    fun bubbleY(c: Context) = sp(c).getInt("bubble_y", -1)
+    fun saveBubble(c: Context, right: Boolean, y: Int) =
+        sp(c).edit().putBoolean("bubble_right", right).putInt("bubble_y", y).apply()
+
+    fun asked(c: Context, permission: String) = sp(c).getBoolean("asked_$permission", false)
+    fun setAsked(c: Context, permission: String) = sp(c).edit().putBoolean("asked_$permission", true).apply()
+}

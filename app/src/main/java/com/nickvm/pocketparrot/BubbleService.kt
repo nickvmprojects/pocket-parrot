@@ -1,0 +1,531 @@
+package com.nickvm.pocketparrot
+
+import android.Manifest
+import android.animation.ValueAnimator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
+import android.media.AudioManager
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.hypot
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Foreground service (types: microphone + mediaPlayback) that owns the floating bubble.
+ *
+ * It is only ever started from the visible MainActivity, so it gets "while-in-use" mic and
+ * audio rights and keeps them while it runs. Bubble taps never start a new service; they only
+ * drive speech recognition inside this one.
+ *
+ * All overlay windows use FLAG_NOT_FOCUSABLE so they never steal focus or the keyboard.
+ */
+class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
+
+    companion object {
+        @Volatile
+        var running = false
+            private set
+
+        const val ACTION_STOP = "com.nickvm.pocketparrot.STOP"
+        private const val CHANNEL_ID = "bubble"
+        private const val NOTIFICATION_ID = 1
+        private const val CARD_VISIBLE_MS = 8_000L
+        private const val RECOGNIZER_WATCHDOG_MS = 6_000L
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var wm: WindowManager
+
+    private var bubble: BubbleView? = null
+    private lateinit var bubbleParams: WindowManager.LayoutParams
+    private var bubbleSize = 0
+
+    private var closeTarget: TextView? = null
+    private var closeShown = false
+
+    private var card: LinearLayout? = null
+    private lateinit var cardParams: WindowManager.LayoutParams
+    private var cardShown = false
+    private lateinit var cardEnglish: TextView
+    private lateinit var cardFrench: TextView
+    private lateinit var cardTimings: TextView
+
+    private var speech: SpeechInput? = null
+    private var speaker: Speaker? = null
+    private var state = BubbleState.IDLE
+    private var started = false
+
+    private var lastEnglish = ""
+    private var lastFrench: String? = null
+    private var awaitingRecognition = false
+
+    // Timings (ms, from SystemClock.elapsedRealtime)
+    private var tStopTap = 0L
+    private var recognitionMs = 0L
+    private var translationMs = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (started) return START_NOT_STICKY
+        started = true
+
+        try {
+            startForeground(
+                NOTIFICATION_ID,
+                buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "Couldn't start bubble: ${e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        wm = getSystemService(WindowManager::class.java)
+        try {
+            createOverlays()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Couldn't show bubble: allow Display over other apps", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        speech = SpeechInput(this, this)
+        speaker = Speaker(this, this)
+        running = true
+        // Not sticky: after the process dies the user reopens the app (we'd have no mic rights otherwise).
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        main.removeCallbacksAndMessages(null)
+        speech?.cancel()
+        speaker?.shutdown()
+        removeCard()
+        hideCloseTarget()
+        bubble?.let { runCatching { wm.removeView(it) } }
+        bubble = null
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- notification
+
+    private fun buildNotification(): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Floating bubble", NotificationManager.IMPORTANCE_LOW)
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 0,
+            Intent(this, BubbleService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val openIntent = PendingIntent.getActivity(
+            this, 1,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Pocket Parrot is on")
+            .setContentText("Tap the bubble, speak English, tap again.")
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_notification), "Stop", stopIntent
+                ).build()
+            )
+            .build()
+    }
+
+    // ---------------------------------------------------------------- overlay windows
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun screen(): Rect = wm.currentWindowMetrics.bounds
+
+    private fun overlayParams(w: Int, h: Int) = WindowManager.LayoutParams(
+        w, h,
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        PixelFormat.TRANSLUCENT
+    ).apply { gravity = Gravity.TOP or Gravity.START }
+
+    private fun createOverlays() {
+        bubbleSize = dp(60)
+        val s = screen()
+        bubbleParams = overlayParams(bubbleSize, bubbleSize).apply {
+            x = if (Prefs.bubbleRight(this@BubbleService)) s.width() - bubbleSize else 0
+            val saved = Prefs.bubbleY(this@BubbleService)
+            y = if (saved >= 0) saved.coerceAtMost(s.height() - bubbleSize - dp(48)) else s.height() / 3
+        }
+        val b = BubbleView(this)
+        b.setOnTouchListener(BubbleTouch())
+        wm.addView(b, bubbleParams)
+        bubble = b
+
+        closeTarget = TextView(this).apply {
+            text = "✕"
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xCC202124.toInt())
+                setStroke(dp(2), 0xFFFFFFFF.toInt())
+            }
+        }
+
+        cardEnglish = TextView(this).apply {
+            setTextColor(0xFFBDC1C6.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        cardFrench = TextView(this).apply {
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, 0)
+        }
+        cardTimings = TextView(this).apply {
+            setTextColor(0xFF9AA0A6.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(4), 0, 0)
+        }
+        card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(0xEE202124.toInt())
+            }
+            addView(cardEnglish)
+            addView(cardFrench)
+            addView(cardTimings)
+            setOnClickListener { replay() }
+        }
+        cardParams = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT)
+    }
+
+    private inner class BubbleTouch : View.OnTouchListener {
+        private val slop = ViewConfiguration.get(this@BubbleService).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var startX = 0
+        private var startY = 0
+        private var dragging = false
+
+        override fun onTouch(v: View, ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX; downY = ev.rawY
+                    startX = bubbleParams.x; startY = bubbleParams.y
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downX
+                    val dy = ev.rawY - downY
+                    if (!dragging && hypot(dx, dy) > slop) {
+                        dragging = true
+                        hideCard()
+                        showCloseTarget()
+                    }
+                    if (dragging) {
+                        bubbleParams.x = startX + dx.roundToInt()
+                        bubbleParams.y = startY + dy.roundToInt()
+                        wm.updateViewLayout(v, bubbleParams)
+                        val near = isOverCloseTarget(ev)
+                        closeTarget?.scaleX = if (near) 1.25f else 1f
+                        closeTarget?.scaleY = if (near) 1.25f else 1f
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        val close = isOverCloseTarget(ev)
+                        hideCloseTarget()
+                        if (close) stopSelf() else snapToEdge()
+                    } else {
+                        v.performClick()
+                        onBubbleTap()
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        hideCloseTarget()
+                        snapToEdge()
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    private fun showCloseTarget() {
+        val t = closeTarget ?: return
+        if (closeShown) return
+        val size = dp(72)
+        val p = overlayParams(size, size).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(64)
+        }
+        t.scaleX = 1f; t.scaleY = 1f
+        runCatching { wm.addView(t, p); closeShown = true }
+    }
+
+    private fun hideCloseTarget() {
+        val t = closeTarget ?: return
+        if (!closeShown) return
+        runCatching { wm.removeView(t) }
+        closeShown = false
+    }
+
+    private fun isOverCloseTarget(ev: MotionEvent): Boolean {
+        val t = closeTarget ?: return false
+        if (!closeShown || t.width == 0) return false
+        val loc = IntArray(2)
+        t.getLocationOnScreen(loc)
+        val cx = loc[0] + t.width / 2f
+        val cy = loc[1] + t.height / 2f
+        return hypot(ev.rawX - cx, ev.rawY - cy) < dp(70)
+    }
+
+    private fun snapToEdge() {
+        val b = bubble ?: return
+        val s = screen()
+        val right = bubbleParams.x + bubbleSize / 2 > s.width() / 2
+        val targetX = if (right) s.width() - bubbleSize else 0
+        bubbleParams.y = bubbleParams.y.coerceIn(0, s.height() - bubbleSize - dp(48))
+        ValueAnimator.ofInt(bubbleParams.x, targetX).apply {
+            duration = 180
+            addUpdateListener {
+                bubbleParams.x = it.animatedValue as Int
+                if (bubble != null) runCatching { wm.updateViewLayout(b, bubbleParams) }
+            }
+            start()
+        }
+        Prefs.saveBubble(this, right, bubbleParams.y)
+    }
+
+    // ---------------------------------------------------------------- the main flow
+
+    private fun setState(s: BubbleState) {
+        state = s
+        bubble?.setState(s)
+    }
+
+    private fun onBubbleTap() {
+        when (state) {
+            BubbleState.IDLE, BubbleState.ERROR -> startListening()
+            BubbleState.LISTENING -> {
+                // Second tap: stop and translate.
+                tStopTap = SystemClock.elapsedRealtime()
+                awaitingRecognition = true
+                setState(BubbleState.THINKING)
+                speech?.stop()
+                main.postDelayed(recognizerWatchdog, RECOGNIZER_WATCHDOG_MS)
+            }
+            BubbleState.THINKING -> Unit // busy; ignore
+            BubbleState.SPEAKING -> speaker?.stop()
+        }
+    }
+
+    private fun startListening() {
+        hideCard()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            showError("Microphone permission is off. Open Pocket Parrot to grant it.")
+            return
+        }
+        val mode = getSystemService(AudioManager::class.java).mode
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
+            showError("Mic is busy (call in progress)")
+            return
+        }
+        speaker?.stop()
+        lastFrench = null
+        awaitingRecognition = false
+        tStopTap = 0L
+        setState(BubbleState.LISTENING)
+        speech?.start()
+    }
+
+    private val recognizerWatchdog = Runnable {
+        if (awaitingRecognition) {
+            awaitingRecognition = false
+            speech?.cancel()
+            showError("The speech recognizer didn't answer. Try again.")
+        }
+    }
+
+    override fun onListeningReady() = Unit
+
+    override fun onFinalText(text: String, endedEarly: Boolean) {
+        main.removeCallbacks(recognizerWatchdog)
+        awaitingRecognition = false
+        if (state != BubbleState.LISTENING && state != BubbleState.THINKING) return
+        val now = SystemClock.elapsedRealtime()
+        if (endedEarly || tStopTap == 0L) tStopTap = now // recognizer stopped on its own
+        recognitionMs = now - tStopTap
+        lastEnglish = text
+        setState(BubbleState.THINKING)
+
+        val tTranslate = SystemClock.elapsedRealtime()
+        Translator.translateAsync(this, text) { result ->
+            if (!running) return@translateAsync
+            translationMs = SystemClock.elapsedRealtime() - tTranslate
+            result.onSuccess { french ->
+                lastFrench = french
+                val note = if (endedEarly) " (stopped on silence)" else ""
+                showCard(text + note, french, timingLine(null), error = false)
+                if (Prefs.textOnly(this)) {
+                    setState(BubbleState.IDLE)
+                } else {
+                    setState(BubbleState.SPEAKING)
+                    speaker?.speak(french)?.let { err ->
+                        setState(BubbleState.IDLE)
+                        showCard(text, "$french\n⚠ $err", timingLine(null), error = false)
+                    }
+                }
+            }.onFailure { e ->
+                showError(e.message ?: "Translation failed", english = text)
+            }
+        }
+    }
+
+    override fun onSpeechError(code: Int, message: String) {
+        main.removeCallbacks(recognizerWatchdog)
+        awaitingRecognition = false
+        showError(message)
+    }
+
+    override fun onSpeechStart() {
+        if (tStopTap > 0 && Prefs.showTimings(this) && cardShown) {
+            cardTimings.text = timingLine(SystemClock.elapsedRealtime() - tStopTap)
+        }
+    }
+
+    override fun onSpeechDone() {
+        if (state == BubbleState.SPEAKING) setState(BubbleState.IDLE)
+    }
+
+    private fun timingLine(speechStartMs: Long?): String {
+        if (!Prefs.showTimings(this)) return ""
+        val speechPart = when {
+            speechStartMs != null -> " · speech starts $speechStartMs ms after tap"
+            Prefs.textOnly(this) -> ""
+            else -> " · speech …"
+        }
+        return "recognition $recognitionMs ms · translation $translationMs ms$speechPart"
+    }
+
+    private fun replay() {
+        val french = lastFrench ?: return
+        if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return
+        speaker?.stop()
+        tStopTap = 0L
+        setState(BubbleState.SPEAKING)
+        speaker?.speak(french)?.let { setState(BubbleState.IDLE) }
+        scheduleCardFade()
+    }
+
+    private fun showError(message: String, english: String = "") {
+        setState(BubbleState.ERROR)
+        showCard(english, message, "", error = true)
+        main.postDelayed({ if (state == BubbleState.ERROR) setState(BubbleState.IDLE) }, 3_000)
+    }
+
+    // ---------------------------------------------------------------- card
+
+    private fun showCard(english: String, french: String, timings: String, error: Boolean) {
+        val c = card ?: return
+        cardEnglish.text = english
+        cardEnglish.visibility = if (english.isEmpty()) View.GONE else View.VISIBLE
+        cardFrench.text = french
+        cardFrench.setTextColor(if (error) 0xFFFF8A80.toInt() else 0xFFFFFFFF.toInt())
+        cardFrench.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (error) 15f else 19f)
+        cardTimings.text = timings
+        cardTimings.visibility = if (timings.isEmpty()) View.GONE else View.VISIBLE
+
+        positionCard()
+        c.animate().cancel()
+        c.alpha = 1f
+        if (cardShown) {
+            runCatching { wm.updateViewLayout(c, cardParams) }
+        } else {
+            runCatching { wm.addView(c, cardParams); cardShown = true }
+        }
+        scheduleCardFade()
+    }
+
+    private fun positionCard() {
+        val s = screen()
+        val cardW = min(s.width() - dp(24), dp(340))
+        cardParams.width = cardW
+        val onRight = bubbleParams.x + bubbleSize / 2 > s.width() / 2
+        cardParams.x = if (onRight) s.width() - cardW - dp(8) else dp(8)
+        val below = bubbleParams.y + bubbleSize + dp(200) < s.height()
+        if (below) {
+            cardParams.gravity = Gravity.TOP or Gravity.START
+            cardParams.y = bubbleParams.y + bubbleSize + dp(6)
+        } else {
+            cardParams.gravity = Gravity.BOTTOM or Gravity.START
+            cardParams.y = s.height() - bubbleParams.y + dp(6)
+        }
+    }
+
+    private val fadeCard = object : Runnable {
+        override fun run() {
+            val c = card ?: return
+            if (speaker?.isSpeaking == true) {
+                main.postDelayed(this, 1_500)
+                return
+            }
+            c.animate().alpha(0f).setDuration(400).withEndAction { removeCard() }.start()
+        }
+    }
+
+    private fun scheduleCardFade() {
+        main.removeCallbacks(fadeCard)
+        main.postDelayed(fadeCard, CARD_VISIBLE_MS)
+    }
+
+    private fun hideCard() {
+        main.removeCallbacks(fadeCard)
+        card?.animate()?.cancel()
+        removeCard()
+    }
+
+    private fun removeCard() {
+        val c = card ?: return
+        if (!cardShown) return
+        runCatching { wm.removeView(c) }
+        cardShown = false
+    }
+}

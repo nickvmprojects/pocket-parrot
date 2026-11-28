@@ -1,0 +1,60 @@
+name: Build and release APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Pick newest Android platform (37, else 36)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          echo "Platforms available:"
+          "$SDKM" --list 2>/dev/null | grep -oE "platforms;android-[0-9.]+" | sort -u | tail -6 || true
+          if "$SDKM" "platforms;android-37" > /dev/null 2>&1 && [ -d "$ANDROID_HOME/platforms/android-37" ]; then
+            echo "PP_SDK=37" >> "$GITHUB_ENV"
+          else
+            "$SDKM" "platforms;android-36" > /dev/null
+            echo "PP_SDK=36" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build signed release APK
+        run: |
+          chmod +x gradlew
+          echo "Compiling against SDK $PP_SDK"
+          ./gradlew --no-daemon --stacktrace assembleRelease -PppSdk="$PP_SDK"
+          cp app/build/outputs/apk/release/app-release.apk pocket-parrot-v0.1.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v0.1.${{ github.run_number }}"
+          gh release create "$TAG" pocket-parrot-v0.1.apk \
+            --title "Pocket Parrot $TAG" \
+            --notes "Build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Compiled for Android SDK $PP_SDK. Download pocket-parrot-v0.1.apk below and install it over the previous version."
+
+      - name: Keep only the 3 newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 100 --json tagName,createdAt --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
+            | xargs -r -n1 gh release delete --cleanup-tag -y
