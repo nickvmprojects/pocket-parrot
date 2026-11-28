@@ -23,24 +23,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Pick newest Android platform (37, else 36)
+      - name: Install Android 17 platform (API 37)
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          echo "Platforms available:"
-          "$SDKM" --list 2>/dev/null | grep -oE "platforms;android-[0-9.]+" | sort -u | tail -6 || true
-          if "$SDKM" "platforms;android-37" > /dev/null 2>&1 && [ -d "$ANDROID_HOME/platforms/android-37" ]; then
-            echo "PP_SDK=37" >> "$GITHUB_ENV"
-          else
-            "$SDKM" "platforms;android-36" > /dev/null
-            echo "PP_SDK=36" >> "$GITHUB_ENV"
-          fi
+          "$SDKM" "platforms;android-37.0" > /dev/null 2>&1 || "$SDKM" "platforms;android-37" > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-36" > /dev/null 2>&1 || true
+          echo "Installed platforms:"; ls "$ANDROID_HOME/platforms"
 
-      - name: Build signed release APK
+      - name: Build signed release APK (SDK 37, fall back to 36)
         run: |
           chmod +x gradlew
-          echo "Compiling against SDK $PP_SDK"
-          ./gradlew --no-daemon --stacktrace assembleRelease -PppSdk="$PP_SDK"
+          if ./gradlew --no-daemon --stacktrace assembleRelease -PppSdk=37; then
+            echo "PP_SDK=37" >> "$GITHUB_ENV"
+          else
+            echo "::warning::SDK 37 build failed, building with SDK 36"
+            ./gradlew --no-daemon --stacktrace clean assembleRelease -PppSdk=36
+            echo "PP_SDK=36" >> "$GITHUB_ENV"
+          fi
           cp app/build/outputs/apk/release/app-release.apk pocket-parrot-v0.1.apk
 
       - name: Publish GitHub Release
