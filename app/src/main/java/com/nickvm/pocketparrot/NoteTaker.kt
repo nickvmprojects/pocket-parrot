@@ -29,8 +29,9 @@ import kotlin.math.roundToInt
  *
  * v0.7: nothing is filed without his choice (no auto-confirm). Every card button needs two taps
  * (first tap highlights it, second does it; one activation with TalkBack). While a card waits,
- * the bubble won't start a new note. Ideas classified later (said offline, or left waiting when
- * the bubble closed) come back as cards when the note taker is idle.
+ * the bubble won't start a new note.
+ * v0.8: Later sends the idea to the review queue (the Idea reviewer companion). Ideas said
+ * offline, or left unanswered when the bubble closed, also wait there.
  * Spec: HANDOFF_v0.6-claude-note-taker.md, changes in HANDOFF_v0.7.md.
  */
 object NoteTakerCompanion : CompanionModule {
@@ -79,13 +80,9 @@ object NoteTakerCompanion : CompanionModule {
     var handlingId: String? = null
         private set
 
-    /** Last host seen, so ideas classified by the background job can come back as cards. */
-    private var lastHost: CompanionHost? = null
-
     // ------------------------------------------------------------------ speech -> note
 
     override fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean) {
-        lastHost = host
         val c = host.context
         // Saved before any network call: never lose a note.
         val note = runCatching { Notes.add(c, text, live = true) }.getOrElse {
@@ -99,7 +96,7 @@ object NoteTakerCompanion : CompanionModule {
             Notes.update(c, note.id) { it.live = false } // classified when the network is back
             Uploader.schedule(c)
             host.setBubbleState(BubbleState.DONE)
-            showMessageCard(host, text, "Saved — I'll ask you to confirm it when you're back online", SAVED_VISIBLE_MS, problem = false)
+            showMessageCard(host, text, "Saved — it'll wait in the Idea reviewer until you're back online", SAVED_VISIBLE_MS, problem = false)
             return
         }
         host.setBubbleState(BubbleState.THINKING) // spirals spin
@@ -125,29 +122,13 @@ object NoteTakerCompanion : CompanionModule {
         }.start()
     }
 
-    /** The bubble is idle on the note taker: show the oldest idea still waiting for a choice. */
-    override fun onIdle(host: CompanionHost) {
-        lastHost = host
-        if (card != null || handlingId != null) return
-        val c = host.context
-        val next = Notes.nextNeedingChoice(c) ?: return
-        val n = Notes.update(c, next.id) { it.live = true } ?: return
-        showDecisionCard(host, n, Ideas.cachedProjects(c))
-    }
-
-    /** The background job classified ideas (back online): offer them if the bubble is idle here. */
-    fun onQueueChanged() {
-        val h = lastHost ?: return
-        if (h.isIdleWith(this)) onIdle(h)
-    }
-
     override fun canStartListening(host: CompanionHost): Boolean = card?.deciding != true
 
     override fun onBlocked(host: CompanionHost) {
         val nc = card ?: return
         host.haptic(confirm = false)
-        setStatus(nc, "Choose Confirm, Change or Undo first", 0xFFFFB74D.toInt())
-        nc.frame.announceForAccessibility("Choose Confirm, Change or Undo first")
+        setStatus(nc, "Choose Confirm, Later, Change or Undo first", 0xFFFFB74D.toInt())
+        nc.frame.announceForAccessibility("Choose Confirm, Later, Change or Undo first")
     }
 
     // ------------------------------------------------------------------ the card
@@ -270,7 +251,7 @@ object NoteTakerCompanion : CompanionModule {
             gravity = Gravity.CENTER
             minHeight = dp(c, 44)
             minWidth = dp(c, 48)
-            setPadding(dp(c, 14), 0, dp(c, 14), 0)
+            setPadding(dp(c, 12), 0, dp(c, 12), 0)
             background = GradientDrawable().apply {
                 cornerRadius = dp(c, 22).toFloat()
                 if (primary) {
@@ -363,6 +344,9 @@ object NoteTakerCompanion : CompanionModule {
             twoTap(host, nc, confirmBtn, "Tap again") { confirm(host, nc, note.project) }
             buttons.addView(spaced(confirmBtn, c))
         }
+        val laterBtn = pill(c, "Later", "Later: keep it for the idea reviewer", primary = false)
+        twoTap(host, nc, laterBtn, "Tap again") { sendToLater(host, nc) }
+        buttons.addView(spaced(laterBtn, c))
         val change = pill(c, "Change", "Change project", primary = false)
         twoTap(host, nc, change, "Tap again") { openPicker(host, nc, list) }
         buttons.addView(spaced(change, c))
@@ -483,6 +467,19 @@ object NoteTakerCompanion : CompanionModule {
         }
     }
 
+    /** Later: the idea waits (CLASSIFIED) in the review queue; nothing is filed. */
+    private fun sendToLater(host: CompanionHost, nc: NoteCard) {
+        if (card !== nc || !nc.deciding) return
+        val id = nc.noteId ?: return
+        endDeciding(nc)
+        Notes.update(host.context, id) { it.live = false }
+        nc.line1.text = "Saved for review ✓"
+        setStatus(nc, "It's waiting in the Idea reviewer (purple tuque) in the crew.")
+        nc.frame.announceForAccessibility("Saved for review")
+        host.setBubbleState(BubbleState.DONE)
+        fadeLater(host, nc, SAVED_VISIBLE_MS)
+    }
+
     private fun undo(host: CompanionHost, nc: NoteCard) {
         if (card !== nc || !nc.deciding) return
         val id = nc.noteId ?: return
@@ -538,8 +535,7 @@ object NoteTakerCompanion : CompanionModule {
 
     /**
      * The bubble is closing or switching companion from Settings. A card still waiting for a
-     * choice is NOT filed: the idea stays waiting (CLASSIFIED) and its card comes back the next
-     * time the note taker is idle.
+     * choice is NOT filed: the idea waits (CLASSIFIED) in the Idea reviewer's queue.
      */
     override fun onInterrupt(host: CompanionHost) {
         val nc = card ?: return

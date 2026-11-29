@@ -41,6 +41,13 @@ interface CompanionModule {
     fun onBlocked(host: CompanionHost) {}
     /** The bubble is idle with this companion showing (service start, card closed, switched to). */
     fun onIdle(host: CompanionHost) {}
+    /**
+     * v0.8: a companion that doesn't listen (the Idea reviewer) handles the tap itself, e.g. by
+     * opening a screen. Return true to skip listening.
+     */
+    fun onTapInstead(host: CompanionHost): Boolean = false
+    /** Small count shown on the bubble and in the fan (0 = none). Must be cheap: it's read on draw. */
+    fun badge(c: Context): Int = 0
 
     companion object {
         const val LOOP_FRAME_MS = 130L
@@ -121,7 +128,8 @@ class TranslatorCompanion(
 
 /** The crew, as data. Order = order in the fan. */
 object Crew {
-    val members: List<CompanionModule> = listOf(TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion)
+    val members: List<CompanionModule> =
+        listOf(TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion, ReviewerCompanion)
 
     fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()
 

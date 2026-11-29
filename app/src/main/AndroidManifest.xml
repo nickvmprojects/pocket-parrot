@@ -41,6 +41,13 @@
             </intent-filter>
         </activity>
 
+        <!-- v0.8: the Idea reviewer's full-screen page (opened from the bubble or Settings). -->
+        <activity
+            android:name=".ReviewActivity"
+            android:exported="false"
+            android:label="Idea reviewer"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".BubbleService"
             android:exported="false"

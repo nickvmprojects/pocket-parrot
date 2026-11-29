@@ -124,7 +124,6 @@ object Uploader {
                 error = Ideas.GitHubException("Couldn't file ideas (${e.javaClass.simpleName}).")
             }
         }
-        if (classified > 0) main.post { NoteTakerCompanion.onQueueChanged() }
         return Result(pushed, Notes.waiting(c), error, waitingForBubble)
     }
 

@@ -117,7 +117,8 @@ class MainActivity : Activity(), Speaker.Listener {
                     "If it hears nothing for 15 s it stops by itself. Tap again to hear it in French. " +
                     "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. " +
                     "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over and starts listening " +
-                    "(the blond kid translates English, the dark-haired kid translates Portuguese, the ginger kid with spiral glasses files ideas). Let go anywhere else to cancel. " +
+                    "(the blond kid translates English, the dark-haired kid translates Portuguese, the ginger kid with spiral glasses files ideas, " +
+                    "the kid with two pairs of glasses reviews waiting ideas). Let go anywhere else to cancel. " +
                     "To close: tap the bubble 7 times fast, drag it onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
             )
@@ -169,6 +170,9 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(waitingLine)
         retryButton = button("Retry now") { retryUploads() }
         col.addView(retryButton)
+        col.addView(button("Review ideas (Idea reviewer)") {
+            startActivity(Intent(this, ReviewActivity::class.java))
+        })
 
         // Spend meter (shared by every companion)
         col.addView(header("Claude spend"))
@@ -294,7 +298,7 @@ class MainActivity : Activity(), Speaker.Listener {
         val ok = Notes.needsChoice(this)
         waitingLine.text = listOfNotNull(
             if (n > 0) "Ideas waiting to upload: $n" else null,
-            if (ok > 0) "Ideas waiting for your OK: $ok (their cards show on the note taker bubble)" else null,
+            if (ok > 0) "Ideas waiting for your review: $ok (Idea reviewer)" else null,
         ).joinToString("\n")
         waitingLine.visibility = if (n > 0 || ok > 0) View.VISIBLE else View.GONE
         retryButton.visibility = if (n > 0) View.VISIBLE else View.GONE

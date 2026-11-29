@@ -521,7 +521,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
             val cx = (bcx + dirX * radius * cos(offset)).roundToInt().coerceIn(size / 2, s.width() - size / 2)
             val cy = (bcy + radius * sin(offset)).roundToInt().coerceIn(size / 2, s.height() - size / 2)
             val v = ImageView(this).apply {
-                setImageBitmap(BubbleView.bitmap(this@BubbleService, c.frames.getValue("idle")))
+                setImageBitmap(BubbleView.withBadge(BubbleView.bitmap(this@BubbleService, c.frames.getValue("idle")), c.badge(this@BubbleService)))
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
@@ -700,6 +700,11 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     private fun startListening() {
         if (!active.canStartListening(this)) { // e.g. the note taker's card still needs a choice
             active.onBlocked(this)
+            return
+        }
+        if (active.onTapInstead(this)) { // e.g. the Idea reviewer opens his page
+            hideCard()
+            setState(BubbleState.IDLE)
             return
         }
         active.onInterrupt(this)

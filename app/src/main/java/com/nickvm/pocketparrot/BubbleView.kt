@@ -27,6 +27,35 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
 
         fun bitmap(context: Context, res: Int): Bitmap =
             cache.getOrPut(res) { BitmapFactory.decodeResource(context.resources, res) }
+
+        private val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE53935.toInt() }
+        private val badgeRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt(); style = Paint.Style.STROKE
+        }
+        private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt(); textAlign = Paint.Align.CENTER; isFakeBoldText = true
+        }
+
+        /** Red count badge (top-right), e.g. ideas waiting for the Idea reviewer. */
+        fun drawBadge(canvas: Canvas, w: Float, count: Int, r: Float) {
+            if (count <= 0) return
+            val cx = w - r - r * 0.15f
+            val cy = r + r * 0.15f
+            badgeRing.strokeWidth = r * 0.16f
+            canvas.drawCircle(cx, cy, r, badgeFill)
+            canvas.drawCircle(cx, cy, r, badgeRing)
+            badgeText.textSize = r * (if (count > 9) 1.0f else 1.25f)
+            val label = if (count > 99) "99+" else count.toString()
+            canvas.drawText(label, cx, cy - (badgeText.descent() + badgeText.ascent()) / 2, badgeText)
+        }
+
+        /** Copy of [src] with a count badge (for fan members). */
+        fun withBadge(src: Bitmap, count: Int): Bitmap {
+            if (count <= 0) return src
+            val out = src.copy(Bitmap.Config.ARGB_8888, true)
+            drawBadge(Canvas(out), out.width.toFloat(), count, out.width * 0.17f)
+            return out
+        }
     }
 
     private val density = resources.displayMetrics.density
@@ -248,6 +277,9 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
         canvas.drawBitmap(current, null, dst, bitmapPaint)
         bitmapPaint.alpha = 255
 
+        if (state == BubbleState.IDLE || state == BubbleState.DONE) {
+            drawBadge(canvas, w, companion.badge(context), dp(11f))
+        }
         if (dim) {
             // Grey badge with "…": listening, but not hearing anything.
             val r = dp(12f)

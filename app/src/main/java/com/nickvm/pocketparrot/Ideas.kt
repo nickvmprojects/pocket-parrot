@@ -205,7 +205,9 @@ object Ideas {
         val quote = n.text.trim().lines().joinToString("\n") { "> $it" }
         val tail = if (n.unclassified) " · unclassified" else ""
         val title = n.summary.ifBlank { fallbackSummary(n.text) }.replace("\n", " ")
-        return "### $title\n- **Added:** $time · by $BY$tail\n$quote"
+        val fixed = n.fixedText.trim().takeIf { it.isNotEmpty() && it != n.text.trim() }
+            ?.let { "\n" + fixedLine(it) }.orEmpty()
+        return "### $title\n- **Added:** $time · by $BY$tail$fixed\n$quote"
     }
 
     /**
@@ -237,18 +239,18 @@ object Ideas {
 
     private fun b64(s: String) = Base64.encodeToString(s.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
 
+    private fun path(file: String) =
+        "$API/contents/" + file.split("/").joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+
     /**
-     * Adds [notes] (all for [project]) to its file in one commit. Retries a changed-sha conflict
-     * (a chat edited the file) up to 3 times. Throws [GitHubException] if it couldn't.
+     * Read-modify-write one file in one commit. [create] gives the starting content if the file
+     * doesn't exist yet (null = it must exist). Retries a changed-sha conflict (a chat edited the
+     * file meanwhile) up to 3 times. Throws [GitHubException] if it couldn't.
      */
-    fun push(c: Context, project: Project, notes: List<Notes.Note>) {
-        val path = "$API/contents/" + project.file.split("/").joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
-        val newestFirst = notes.sortedByDescending { it.createdAt }
-        val message = if (notes.size == 1) "idea(${project.id}): ${newestFirst[0].summary.ifBlank { fallbackSummary(newestFirst[0].text) }}"
-        else "idea(${project.id}): ${notes.size} ideas"
+    private fun updateFile(c: Context, file: String, message: String, create: (() -> String)?, change: (String) -> String) {
         var lastError: GitHubException? = null
-        repeat(4) { attempt ->
-            val get = http(c, "GET", path, null)
+        repeat(4) {
+            val get = http(c, "GET", path(file), null)
             val (content, sha) = when (get.code) {
                 200 -> {
                     val o = JSONObject(get.body)
@@ -258,20 +260,160 @@ object Ideas {
                     // Either the file doesn't exist yet, or the token can't see the repo. Check which.
                     val repo = http(c, "GET", API, null)
                     if (repo.code != 200) throw httpError(repo)
-                    newFile(project) to null
+                    val start = create ?: throw GitHubException("$file isn't in the ideas repo anymore.", 404)
+                    start() to null
                 }
                 else -> throw httpError(get)
             }
-            val updated = insertPending(content, newestFirst.map { entry(it) })
+            val updated = change(content)
+            if (updated == content) return // nothing to change
             val body = JSONObject().put("message", message).put("content", b64(updated))
             if (sha != null) body.put("sha", sha)
-            val put = http(c, "PUT", path, body)
+            val put = http(c, "PUT", path(file), body)
             when {
                 put.code in 200..299 -> return
                 put.code == 409 || put.code == 422 -> lastError = GitHubException("The file changed on GitHub; retrying.", put.code)
                 else -> throw httpError(put)
             }
         }
-        throw lastError ?: GitHubException("Couldn't file the idea.")
+        throw lastError ?: GitHubException("Couldn't update $file.")
+    }
+
+    /** Adds [notes] (all for [project]) under its "## Pending", one commit. */
+    fun push(c: Context, project: Project, notes: List<Notes.Note>) {
+        val newestFirst = notes.sortedByDescending { it.createdAt }
+        val message = if (notes.size == 1) "idea(${project.id}): ${newestFirst[0].summary.ifBlank { fallbackSummary(newestFirst[0].text) }}"
+        else "idea(${project.id}): ${notes.size} ideas"
+        updateFile(c, project.file, message, { newFile(project) }) { insertPending(it, newestFirst.map { n -> entry(n) }) }
+        if (project.id == cachedProjects(c).fallback) bumpUnsortedCount(c, notes.size)
+    }
+
+    // ------------------------------------------------------------------ v0.8: reviewing Unsorted
+
+    const val REVIEWER_BY = "Nicholas (Pocket Parrot app, idea reviewer)"
+
+    fun fixedLine(text: String) = "- **Fixed by Nicholas:** " + text.trim().replace(Regex("\\s*\\n\\s*"), " ")
+
+    fun nowStamp(): String = TIME_FMT.format(Instant.now().atZone(ZONE))
+
+    /** One entry under "## Pending" in a file on GitHub. [lines] is the whole block, "### " line first. */
+    class Entry(val file: String, val lines: List<String>) {
+        val title get() = lines.first().removePrefix("###").trim()
+        val added get() = lines.firstOrNull { it.startsWith("- **Added:**") }?.removePrefix("- **Added:**")?.trim().orEmpty()
+        val words get() = lines.filter { it.startsWith(">") }.joinToString("\n") { it.removePrefix(">").trim() }
+        val fixed get() = lines.firstOrNull { it.startsWith("- **Fixed by Nicholas:**") }
+            ?.removePrefix("- **Fixed by Nicholas:**")?.trim().orEmpty()
+    }
+
+    private fun sectionRange(lines: List<String>, heading: String): IntRange? {
+        val start = lines.indexOfFirst { it.trim().equals(heading, ignoreCase = true) }
+        if (start < 0) return null
+        var end = lines.size
+        for (i in start + 1 until lines.size) if (lines[i].startsWith("## ")) { end = i; break }
+        return (start + 1) until end
+    }
+
+    fun pendingEntries(file: String, content: String): List<Entry> {
+        val lines = content.replace("\r\n", "\n").split("\n")
+        val r = sectionRange(lines, "## Pending") ?: return emptyList()
+        val out = mutableListOf<Entry>()
+        var cur: MutableList<String>? = null
+        for (i in r) {
+            val l = lines[i]
+            if (l.startsWith("### ")) { cur?.let { out += Entry(file, trimBlank(it)) }; cur = mutableListOf(l) }
+            else cur?.add(l)
+        }
+        cur?.let { out += Entry(file, trimBlank(it)) }
+        return out
+    }
+
+    private fun trimBlank(l: List<String>) = l.dropLastWhile { it.isBlank() }
+
+    /** Pending entries of unsorted.md (network). Also refreshes the cached count for the badge. */
+    fun unsortedPending(c: Context): List<Entry> {
+        val list = projects(c)
+        val file = list.unsorted.file
+        val r = http(c, "GET", path(file), null, raw = true)
+        val entries = when (r.code) {
+            200 -> pendingEntries(file, r.body)
+            404 -> emptyList()
+            else -> throw httpError(r)
+        }
+        cache(c).edit().putInt("unsorted_pending", entries.size).apply()
+        return entries
+    }
+
+    fun cachedUnsortedCount(c: Context) = cache(c).getInt("unsorted_pending", 0)
+    private fun bumpUnsortedCount(c: Context, by: Int) =
+        cache(c).edit().putInt("unsorted_pending", (cachedUnsortedCount(c) + by).coerceAtLeast(0)).apply()
+
+    /** Removes [e]'s block from Pending (matched by its title + Added lines). Null if not found. */
+    private fun removeBlock(content: String, e: Entry): Pair<MutableList<String>, Int>? {
+        val lines = content.replace("\r\n", "\n").split("\n").toMutableList()
+        val r = sectionRange(lines, "## Pending") ?: return null
+        val start = r.firstOrNull { lines[it] == e.lines.first() && lines.subList(it, minOf(lines.size, it + e.lines.size)) == e.lines }
+            ?: return null
+        var end = start + e.lines.size
+        while (end < lines.size && lines[end].isBlank() && end < r.last + 1) end++
+        repeat(end - start) { lines.removeAt(start) }
+        return lines to start
+    }
+
+    /** Edited copy of an entry: new title, a Fixed line (if the words were fixed), extra lines after Added. */
+    fun edited(e: Entry, title: String, fixed: String, extra: List<String> = emptyList()): List<String> {
+        val out = mutableListOf("### " + title.ifBlank { e.title }.replace("\n", " "))
+        val body = e.lines.drop(1).filterNot { it.startsWith("- **Fixed by Nicholas:**") }
+        val addedAt = body.indexOfFirst { it.startsWith("- **Added:**") }
+        val insert = mutableListOf<String>()
+        if (fixed.isNotBlank() && fixed.trim() != e.words.trim()) insert += fixedLine(fixed)
+        insert += extra
+        if (addedAt >= 0) out += body.subList(0, addedAt + 1) + insert + body.subList(addedAt + 1, body.size)
+        else out += insert + body
+        return out
+    }
+
+    private fun insertDone(lines: MutableList<String>, block: List<String>) {
+        var idx = lines.indexOfFirst { it.trim().equals("## Done", ignoreCase = true) }
+        if (idx < 0) { lines += listOf("", "## Done"); idx = lines.size - 1 }
+        var j = idx + 1
+        while (j < lines.size && lines[j].isBlank()) j++
+        lines.subList(idx + 1, j).clear()
+        lines.addAll(idx + 1, listOf("") + block + listOf(""))
+    }
+
+    /** Moves an Unsorted entry to [target]'s file (top of Pending), then to Done in Unsorted. */
+    fun moveUnsorted(c: Context, e: Entry, target: Project, title: String, fixed: String) {
+        val list = cachedProjects(c)
+        val block = edited(e, title, fixed)
+        updateFile(c, target.file, "idea(${target.id}): ${block.first().removePrefix("### ")} (from unsorted)", { newFile(target) }) {
+            if (it.contains(block.first() + "\n" + block[1])) it else insertPending(it, listOf(block.joinToString("\n")))
+        }
+        val done = "- **Done:** ${nowStamp()} · by $REVIEWER_BY · moved to ${target.file}"
+        updateFile(c, e.file, "unsorted: moved \"${e.title}\" to ${target.file}", null) { content ->
+            val (lines, _) = removeBlock(content, e) ?: return@updateFile content
+            insertDone(lines, edited(e, e.title, e.fixed, listOf(done)))
+            lines.joinToString("\n")
+        }
+        if (e.file == list.unsorted.file) bumpUnsortedCount(c, -1)
+    }
+
+    /** Keeps an entry in Unsorted but saves the edits (title / fixed words) in place. */
+    fun editInPlace(c: Context, e: Entry, title: String, fixed: String) {
+        updateFile(c, e.file, "unsorted: edited \"${e.title}\"", null) { content ->
+            val (lines, at) = removeBlock(content, e) ?: return@updateFile content
+            lines.addAll(at, edited(e, title, fixed) + listOf(""))
+            lines.joinToString("\n")
+        }
+    }
+
+    /** Discards an Unsorted entry: moved to Done with a Done line saying so. */
+    fun discardUnsorted(c: Context, e: Entry) {
+        val done = "- **Done:** ${nowStamp()} · by $REVIEWER_BY · discarded"
+        updateFile(c, e.file, "unsorted: discarded \"${e.title}\"", null) { content ->
+            val (lines, _) = removeBlock(content, e) ?: return@updateFile content
+            insertDone(lines, edited(e, e.title, e.fixed, listOf(done)))
+            lines.joinToString("\n")
+        }
+        bumpUnsortedCount(c, -1)
     }
 }

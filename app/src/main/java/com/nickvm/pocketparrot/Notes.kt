@@ -29,12 +29,14 @@ object Notes {
         var status: Status = Status.NEW,
         var live: Boolean = false,    // the bubble is handling it right now (job leaves it alone)
         var updatedAt: Long = createdAt,
+        var fixedText: String = "",   // v0.8: Nicholas's corrected/completed words (original kept)
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("id", id).put("createdAt", createdAt).put("text", text)
             .put("project", project).put("summary", summary).put("confidence", confidence)
             .put("second", second ?: JSONObject.NULL).put("unclassified", unclassified)
             .put("status", status.name).put("live", live).put("updatedAt", updatedAt)
+            .put("fixedText", fixedText)
 
         companion object {
             fun fromJson(o: JSONObject) = Note(
@@ -49,6 +51,7 @@ object Notes {
                 status = runCatching { Status.valueOf(o.getString("status")) }.getOrDefault(Status.NEW),
                 live = o.optBoolean("live"),
                 updatedAt = o.optLong("updatedAt", o.getLong("createdAt")),
+                fixedText = o.optString("fixedText"),
             )
         }
     }
@@ -74,6 +77,7 @@ object Notes {
         }
         val arr = JSONArray()
         kept.forEach { arr.put(it.toJson()) }
+        needsChoiceCount = kept.count { it.status == Status.CLASSIFIED }
         val f = file(c)
         val out = f.startWrite()
         try {
@@ -111,6 +115,20 @@ object Notes {
     /** Notes the uploader still has work on: not classified yet, or confirmed and not pushed. */
     fun waiting(c: Context): Int = synchronized(lock) {
         readAll(c).count { it.status == Status.NEW || it.status == Status.CONFIRMED }
+    }
+
+    /** Cached count of ideas waiting for review (for the reviewer's badge; -1 = not read yet). */
+    @Volatile
+    private var needsChoiceCount = -1
+
+    fun needsChoiceFast(c: Context): Int {
+        if (needsChoiceCount < 0) needsChoiceCount = needsChoice(c)
+        return needsChoiceCount
+    }
+
+    /** Ideas waiting for review, oldest first (the idea reviewer's local list). */
+    fun waitingForReview(c: Context): List<Note> = synchronized(lock) {
+        readAll(c).filter { it.status == Status.CLASSIFIED }.sortedBy { it.createdAt }
     }
 
     /** Classified notes waiting for the user's Confirm/Change/Undo (v0.7: nothing auto-files). */
