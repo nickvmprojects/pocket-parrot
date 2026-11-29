@@ -3,6 +3,10 @@ name: Build and release APK
 on:
   push:
     branches: [main]
+    # Art scripts/layers and docs don't change the APK: no build for those alone.
+    paths-ignore:
+      - 'art/**'
+      - '**.md'
   workflow_dispatch:
 
 permissions:
