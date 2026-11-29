@@ -109,7 +109,7 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(
             text(
                 "Tap the bubble and speak English. Tap again to hear it in French. " +
-                    "Tap while it speaks to stop. Tap the card to replay, or tap a word on it to see what it matches. " +
+                    "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. Tap the bubble 7 times fast to close it. " +
                     "Hold the bubble 2 seconds to switch between English and Portuguese. " +
                     "To close: drag the bubble onto the ✕ at the bottom, or use Stop in the notification.",
                 13f

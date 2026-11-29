@@ -28,4 +28,15 @@ object Words {
         tokens.forEachIndexed { i, t -> if (offset == t.end) return i }
         return -1
     }
+
+    /** Token containing [offset], or else the closest token (used while dragging a selection). */
+    fun nearest(tokens: List<Token>, offset: Int): Int {
+        if (tokens.isEmpty()) return -1
+        val hit = at(tokens, offset)
+        if (hit >= 0) return hit
+        return tokens.indices.minByOrNull { i ->
+            val t = tokens[i]
+            if (offset < t.start) t.start - offset else offset - t.end
+        } ?: -1
+    }
 }

@@ -94,6 +94,7 @@ class BubbleView(context: Context) : View(context) {
     // ------------------------------------------------------------ public API
 
     fun setState(s: BubbleState) {
+        if (isPoofing) return
         if (s == state && s != BubbleState.IDLE) return
         state = s
         frameHandler.removeCallbacksAndMessages(null)
@@ -148,6 +149,32 @@ class BubbleView(context: Context) : View(context) {
         invalidate()
     }
 
+    // ---- poof (fast close)
+    private var poofProgress = -1f // -1 = not poofing
+    private val puffFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF5F5F5.toInt() }
+    private val puffStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.5f)
+        color = 0xFF9E9E9E.toInt()
+    }
+
+    val isPoofing: Boolean get() = poofProgress >= 0f
+
+    /** Quick "poof": the character shrinks and fades while puffs burst outward. Then [onEnd]. */
+    fun poof(onEnd: () -> Unit) {
+        frameHandler.removeCallbacksAndMessages(null)
+        micAnim.cancel()
+        cancelHold()
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 350
+            addUpdateListener { poofProgress = it.animatedValue as Float; invalidate() }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) = onEnd()
+            })
+            start()
+        }
+    }
+
     // ------------------------------------------------------------ frame scheduler
 
     private fun show(name: String) {
@@ -191,10 +218,39 @@ class BubbleView(context: Context) : View(context) {
 
     // ------------------------------------------------------------ drawing
 
+    private fun drawPoof(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w / 2f
+        val cy = h / 2f
+        // character shrinks and fades
+        val scale = 1f - 0.85f * p
+        bitmapPaint.alpha = (255 * (1f - p)).toInt()
+        dst.set(cx - w / 2 * scale, cy - h / 2 * scale, cx + w / 2 * scale, cy + h / 2 * scale)
+        canvas.drawBitmap(current, null, dst, bitmapPaint)
+        bitmapPaint.alpha = 255
+        // puffs burst outward
+        val alpha = (255 * (1f - p * p)).toInt()
+        puffFill.alpha = alpha
+        puffStroke.alpha = alpha
+        val maxR = minOf(w, h) / 2f
+        for (i in 0 until 8) {
+            val angle = Math.toRadians(i * 45.0 + 22.5)
+            val dist = maxR * (0.15f + 0.6f * p)
+            val r = dp(5f) + dp(6f) * p * (if (i % 2 == 0) 1f else 0.7f)
+            val x = cx + (dist * Math.cos(angle)).toFloat()
+            val y = cy + (dist * Math.sin(angle)).toFloat()
+            canvas.drawCircle(x, y, r, puffFill)
+            canvas.drawCircle(x, y, r, puffStroke)
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
+        if (isPoofing) {
+            drawPoof(canvas, w, h, poofProgress)
+            return
+        }
         dst.set(0f, 0f, w, h)
         canvas.drawBitmap(current, null, dst, bitmapPaint)
 

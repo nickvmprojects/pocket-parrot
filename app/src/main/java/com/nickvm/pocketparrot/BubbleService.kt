@@ -25,6 +25,7 @@ import android.content.SharedPreferences
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
+import android.widget.Magnifier
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -63,6 +64,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         private const val RELATED_BG = 0x99F9A825.toInt()
         private const val RECOGNIZER_WATCHDOG_MS = 6_000L
         private const val HOLD_TO_SWITCH_MS = 2_000L
+        private const val FAST_CLOSE_TAPS = 7          // "more than 6 taps…
+        private const val FAST_CLOSE_WINDOW_MS = 2_500L // …within 2.5 s" closes the bubble
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -86,6 +89,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     private var speaker: Speaker? = null
     private var state = BubbleState.IDLE
     private var started = false
+    private var closing = false // fast-close poof in progress
 
     private var lastEnglish = ""
     private var lastFrench: String? = null
@@ -96,8 +100,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         val frenchTokens = Words.french(french)
         var links: Map<Int, List<Int>>? = null
         var aligning = false
-        var selFrench = -1
-        var selSource = -1
+        var selFrench: IntRange? = null   // continuous run of French tokens
+        var selSource: IntRange? = null   // continuous run of source tokens
         var baseTimings = ""
     }
 
@@ -265,7 +269,9 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         }
         cardFrench.setOnTouchListener(WordTouch(french = true))
         cardEnglish.setOnTouchListener(WordTouch(french = false))
-        cardParams = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT)
+        cardParams = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        }
     }
 
     private inner class BubbleTouch : View.OnTouchListener {
@@ -290,6 +296,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         }
 
         override fun onTouch(v: View, ev: MotionEvent): Boolean {
+            if (bubble?.isPoofing == true) return true
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.rawX; downY = ev.rawY
@@ -330,7 +337,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                         if (close) stopSelf() else snapToEdge()
                     } else {
                         v.performClick()
-                        onBubbleTap()
+                        if (!registerTapAndCheckFastClose()) onBubbleTap()
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -394,8 +401,29 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     // ---------------------------------------------------------------- the main flow
 
     private fun setState(s: BubbleState) {
+        if (closing) return
         state = s
         bubble?.setState(s)
+    }
+
+    private val recentTaps = ArrayDeque<Long>()
+
+    /** Fast close: 7+ taps within 2.5 s → poof and stop. Returns true if closing. */
+    private fun registerTapAndCheckFastClose(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        recentTaps.addLast(now)
+        while (recentTaps.isNotEmpty() && now - recentTaps.first() > FAST_CLOSE_WINDOW_MS) recentTaps.removeFirst()
+        if (recentTaps.size < FAST_CLOSE_TAPS) return false
+        recentTaps.clear()
+        closing = true
+        main.removeCallbacks(recognizerWatchdog)
+        speech?.cancel()
+        speaker?.stop()
+        hideCard()
+        bubble?.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        val b = bubble
+        if (b == null) stopSelf() else b.poof { stopSelf() }
+        return true
     }
 
     private fun switchLanguage() {
@@ -463,7 +491,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         val tTranslate = SystemClock.elapsedRealtime()
         val language = Prefs.inputLanguage(this)
         Translator.translateAsync(this, text, language) { result ->
-            if (!running) return@translateAsync
+            if (!running || closing) return@translateAsync
             translationMs = SystemClock.elapsedRealtime() - tTranslate
             result.onSuccess { french ->
                 lastFrench = french
@@ -572,38 +600,96 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         return "Tip: tap a word to see what it matches"
     }
 
-    /** Taps on a word highlight it and its match; taps anywhere else on the card replay the audio. */
+    /**
+     * Tap a word: select it (tap it again to clear). Press and drag: select the continuous run of
+     * words from where you pressed to under your finger, with a magnifier above the finger.
+     * Taps outside words replay the audio.
+     */
     private inner class WordTouch(private val french: Boolean) : View.OnTouchListener {
         private val slop = ViewConfiguration.get(this@BubbleService).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
+        private var anchor = -1
+        private var dragging = false
+        private var magnifier: Magnifier? = null
+
+        private fun tokenAt(v: View, ev: MotionEvent, nearest: Boolean): Int {
+            val wc = wordCard ?: return -1
+            val tokens = if (french) wc.frenchTokens else wc.sourceTokens
+            val offset = (v as TextView).getOffsetForPosition(ev.x, ev.y)
+            return if (nearest) Words.nearest(tokens, offset) else Words.at(tokens, offset)
+        }
 
         override fun onTouch(v: View, ev: MotionEvent): Boolean {
+            val wc = wordCard
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y }
-                MotionEvent.ACTION_UP -> {
-                    if (hypot(ev.x - downX, ev.y - downY) > slop) return true
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x; downY = ev.y
+                    dragging = false
+                    anchor = if (wc != null) tokenAt(v, ev, nearest = false) else -1
+                    main.removeCallbacks(fadeCard) // don't fade while the finger is down
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (wc == null || anchor < 0) return true
+                    if (!dragging && hypot(ev.x - downX, ev.y - downY) > slop) {
+                        dragging = true
+                        magnifier = runCatching {
+                            Magnifier.Builder(v)
+                                .setSize(dp(150), dp(44))
+                                .setInitialZoom(1.5f)
+                                .setDefaultSourceToMagnifierOffset(0, -dp(46))
+                                .setClippingEnabled(false)
+                                .build()
+                        }.getOrNull()
+                    }
+                    if (dragging) {
+                        val cur = tokenAt(v, ev, nearest = true)
+                        if (cur >= 0) select(wc, minOf(anchor, cur)..maxOf(anchor, cur))
+                        runCatching { magnifier?.show(ev.x, ev.y) }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    runCatching { magnifier?.dismiss() }
+                    magnifier = null
+                    if (ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        dragging = false
+                        scheduleExploreFade()
+                        return true
+                    }
                     v.performClick()
-                    val wc = wordCard
-                    if (wc == null) { replay(); return true }
-                    val offset = (v as TextView).getOffsetForPosition(ev.x, ev.y)
-                    val tokens = if (french) wc.frenchTokens else wc.sourceTokens
-                    val idx = Words.at(tokens, offset)
-                    if (idx < 0) replay() else onWordTap(wc, french, idx)
+                    when {
+                        dragging && wc != null -> onSelectionDone(wc)
+                        wc == null || anchor < 0 -> replay()
+                        else -> {
+                            val same = (if (french) wc.selFrench else wc.selSource) == anchor..anchor
+                            select(wc, if (same) null else anchor..anchor)
+                            onSelectionDone(wc)
+                        }
+                    }
+                    dragging = false
                 }
             }
             return true
         }
+
+        private fun select(wc: WordCard, range: IntRange?) {
+            if (french) {
+                wc.selFrench = range; wc.selSource = null
+            } else {
+                wc.selSource = range; wc.selFrench = null
+            }
+            renderHighlights()
+        }
     }
 
-    private fun onWordTap(wc: WordCard, french: Boolean, idx: Int) {
-        // Keep the card up while exploring.
+    private fun scheduleExploreFade() {
         main.removeCallbacks(fadeCard)
         main.postDelayed(fadeCard, CARD_EXPLORE_MS)
-        val sameAgain = if (french) wc.selFrench == idx else wc.selSource == idx
-        wc.selFrench = if (french && !sameAgain) idx else -1
-        wc.selSource = if (!french && !sameAgain) idx else -1
-        if (wc.links == null && !wc.aligning && (wc.selFrench >= 0 || wc.selSource >= 0)) fetchLinks(wc)
+    }
+
+    private fun onSelectionDone(wc: WordCard) {
+        scheduleExploreFade() // keep the card up while exploring
+        if (wc.links == null && !wc.aligning && (wc.selFrench != null || wc.selSource != null)) fetchLinks(wc)
         renderHighlights()
     }
 
@@ -623,28 +709,22 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     private fun renderHighlights() {
         val wc = wordCard ?: return
         val links = wc.links
-        val frenchSel = mutableSetOf<Int>()
-        val sourceSel = mutableSetOf<Int>()
-        var frenchRel = emptySet<Int>()
-        var sourceRel = emptySet<Int>()
-        if (wc.selFrench >= 0) {
-            frenchSel += wc.selFrench
-            sourceRel = links?.get(wc.selFrench)?.toSet().orEmpty()
-        }
-        if (wc.selSource >= 0) {
-            sourceSel += wc.selSource
-            frenchRel = links?.filterValues { wc.selSource in it }?.keys.orEmpty()
-        }
+        val frenchSel = wc.selFrench?.toSet().orEmpty()
+        val sourceSel = wc.selSource?.toSet().orEmpty()
+        // Union of matches for every selected word.
+        val sourceRel = frenchSel.flatMap { links?.get(it).orEmpty() }.toSet()
+        val frenchRel = links?.filterValues { srcs -> srcs.any { it in sourceSel } }?.keys.orEmpty()
 
         cardFrench.text = highlight(cardFrench.text.toString(), wc.frenchTokens, frenchSel, frenchRel)
         cardEnglish.text = highlight(cardEnglish.text.toString(), wc.sourceTokens, sourceSel, sourceRel)
 
-        val anySel = wc.selFrench >= 0 || wc.selSource >= 0
+        val anySel = wc.selFrench != null || wc.selSource != null
         val status = when {
             !anySel -> wc.baseTimings
             wc.aligning -> "Linking words…"
             links == null -> wc.baseTimings
-            sourceRel.isEmpty() && frenchRel.isEmpty() -> "No direct match for this word"
+            sourceRel.isEmpty() && frenchRel.isEmpty() ->
+                if (frenchSel.size + sourceSel.size > 1) "No direct match for these words" else "No direct match for this word"
             else -> ""
         }
         cardTimings.text = status

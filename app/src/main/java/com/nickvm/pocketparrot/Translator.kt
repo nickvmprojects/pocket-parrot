@@ -67,27 +67,25 @@ object Translator {
         }
         Thread {
             val result = runCatching {
-                val reply = call(key, ALIGN_PROMPT, user, maxTokens = 600)
+                val reply = call(key, ALIGN_PROMPT, user, maxTokens = 1500)
                 parseLinks(reply, sourceTokens.size, frenchTokens.size)
             }
             main.post { done(result) }
         }.start()
     }
 
+    private val pairRegex = Regex("""\[\s*(\d+)\s*,\s*\[([\d\s,]*)\]""")
+
+    /** Reads every complete [french,[source...]] pair, even if the JSON was cut off or wrapped. */
     private fun parseLinks(reply: String, sourceCount: Int, frenchCount: Int): Map<Int, List<Int>> {
-        val start = reply.indexOf('{')
-        val end = reply.lastIndexOf('}')
-        if (start < 0 || end <= start) throw TranslationException("Couldn't read the word links.")
-        val links = runCatching { JSONObject(reply.substring(start, end + 1)).getJSONArray("links") }
-            .getOrElse { throw TranslationException("Couldn't read the word links.") }
+        if (!reply.contains('[')) throw TranslationException("Couldn't read the word links.")
         val out = mutableMapOf<Int, List<Int>>()
-        for (i in 0 until links.length()) {
-            val pair = links.optJSONArray(i) ?: continue
-            val f = pair.optInt(0, -1)
-            val srcArr = pair.optJSONArray(1) ?: continue
+        for (m in pairRegex.findAll(reply)) {
+            val f = m.groupValues[1].toIntOrNull() ?: continue
             if (f !in 0 until frenchCount) continue
-            val src = (0 until srcArr.length()).map { srcArr.optInt(it, -1) }.filter { it in 0 until sourceCount }
-            if (src.isNotEmpty()) out[f] = src
+            val src = m.groupValues[2].split(',').mapNotNull { it.trim().toIntOrNull() }
+                .filter { it in 0 until sourceCount }
+            if (src.isNotEmpty()) out[f] = (out[f].orEmpty() + src).distinct()
         }
         return out
     }
@@ -96,23 +94,36 @@ object Translator {
 
     private fun call(apiKey: String, system: String, user: String, maxTokens: Int): String {
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
-        return try {
-            request(apiKey, system, user, maxTokens, withTemperature = true)
-        } catch (e: TemperatureRejected) {
-            // Some models don't accept a temperature setting; retry once without it.
-            request(apiKey, system, user, maxTokens, withTemperature = false)
+        // We ask for low temperature and no extended thinking (thinking can use up the whole
+        // reply budget and leave no text). If the model rejects either setting, drop it and retry.
+        var temperature = true
+        var thinkingOff = true
+        repeat(3) {
+            try {
+                return request(apiKey, system, user, maxTokens, temperature, thinkingOff)
+            } catch (e: SettingRejected) {
+                when (e.setting) {
+                    "temperature" -> temperature = false
+                    "thinking" -> thinkingOff = false
+                }
+            }
         }
+        throw TranslationException("Claude rejected the request settings.")
     }
 
-    private class TemperatureRejected : Exception()
+    private class SettingRejected(val setting: String) : Exception()
 
-    private fun request(apiKey: String, system: String, user: String, maxTokens: Int, withTemperature: Boolean): String {
+    private fun request(
+        apiKey: String, system: String, user: String, maxTokens: Int,
+        withTemperature: Boolean, thinkingOff: Boolean,
+    ): String {
         val json = JSONObject()
             .put("model", MODEL)
             .put("max_tokens", maxTokens)
             .put("system", system)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
         if (withTemperature) json.put("temperature", 0.2)
+        if (thinkingOff) json.put("thinking", JSONObject().put("type", "disabled"))
         val body = json.toString()
 
         val conn = URL(ENDPOINT).openConnection() as HttpURLConnection
@@ -142,7 +153,10 @@ object Translator {
             val apiMsg = runCatching { JSONObject(text).getJSONObject("error").getString("message") }
                 .getOrDefault("")
             if (code == 400 && withTemperature && apiMsg.contains("temperature", ignoreCase = true)) {
-                throw TemperatureRejected()
+                throw SettingRejected("temperature")
+            }
+            if (code == 400 && thinkingOff && apiMsg.contains("thinking", ignoreCase = true)) {
+                throw SettingRejected("thinking")
             }
             throw TranslationException(
                 when {
@@ -157,7 +171,8 @@ object Translator {
             )
         }
 
-        val content = JSONObject(text).optJSONArray("content") ?: JSONArray()
+        val reply = JSONObject(text)
+        val content = reply.optJSONArray("content") ?: JSONArray()
         for (i in 0 until content.length()) {
             val block = content.getJSONObject(i)
             if (block.optString("type") == "text") {
@@ -165,6 +180,7 @@ object Translator {
                 if (out.isNotEmpty()) return out
             }
         }
-        throw TranslationException("Claude returned an empty reply.")
+        val stop = reply.optString("stop_reason", "unknown")
+        throw TranslationException("Claude returned no text (stop reason: $stop).")
     }
 }
