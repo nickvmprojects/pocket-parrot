@@ -22,6 +22,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
 import android.content.SharedPreferences
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -55,6 +58,9 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         private const val CHANNEL_ID = "bubble"
         private const val NOTIFICATION_ID = 1
         private const val CARD_VISIBLE_MS = 8_000L
+        private const val CARD_EXPLORE_MS = 15_000L
+        private const val SELECTED_BG = 0xE6F9A825.toInt()
+        private const val RELATED_BG = 0x99F9A825.toInt()
         private const val RECOGNIZER_WATCHDOG_MS = 6_000L
         private const val HOLD_TO_SWITCH_MS = 2_000L
     }
@@ -83,6 +89,19 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
 
     private var lastEnglish = ""
     private var lastFrench: String? = null
+
+    /** The translation shown on the card, with its tappable words and (once fetched) word links. */
+    private class WordCard(val source: String, val french: String, val language: String) {
+        val sourceTokens = Words.source(source)
+        val frenchTokens = Words.french(french)
+        var links: Map<Int, List<Int>>? = null
+        var aligning = false
+        var selFrench = -1
+        var selSource = -1
+        var baseTimings = ""
+    }
+
+    private var wordCard: WordCard? = null
     private var awaitingRecognition = false
 
     // Timings (ms, from SystemClock.elapsedRealtime)
@@ -244,6 +263,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
             addView(cardTimings)
             setOnClickListener { replay() }
         }
+        cardFrench.setOnTouchListener(WordTouch(french = true))
+        cardEnglish.setOnTouchListener(WordTouch(french = false))
         cardParams = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT)
     }
 
@@ -440,20 +461,25 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         setState(BubbleState.THINKING)
 
         val tTranslate = SystemClock.elapsedRealtime()
-        Translator.translateAsync(this, text, Prefs.inputLanguage(this)) { result ->
+        val language = Prefs.inputLanguage(this)
+        Translator.translateAsync(this, text, language) { result ->
             if (!running) return@translateAsync
             translationMs = SystemClock.elapsedRealtime() - tTranslate
             result.onSuccess { french ->
                 lastFrench = french
-                val note = if (endedEarly) " (stopped on silence)" else ""
-                showCard(text + note, french, timingLine(null), error = false)
+                val lines = listOf(
+                    if (endedEarly) "(stopped on silence)" else "",
+                    wordHint(),
+                    timingLine(null),
+                ).filter { it.isNotEmpty() }
+                showCard(text, french, lines.joinToString("\n"), error = false, words = WordCard(text, french, language))
                 if (Prefs.textOnly(this)) {
                     setState(BubbleState.DONE)
                 } else {
                     // Stay on the thinking face until audio actually starts (onSpeechStart).
                     speaker?.speak(french)?.let { err ->
                         setState(BubbleState.DONE)
-                        showCard(text, "$french\n⚠ $err", timingLine(null), error = false)
+                        showCard(text, "$french\n⚠ $err", timingLine(null), error = false, words = wordCard)
                     }
                 }
             }.onFailure { e ->
@@ -484,7 +510,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     override fun onSpeechFailed(message: String) {
         if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) setState(BubbleState.DONE)
         val french = lastFrench ?: return
-        showCard(lastEnglish, "$french\n⚠ $message", timingLine(null), error = false)
+        showCard(lastEnglish, "$french\n⚠ $message", timingLine(null), error = false, words = wordCard)
     }
 
     private fun timingLine(speechStartMs: Long?): String {
@@ -513,8 +539,10 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
 
     // ---------------------------------------------------------------- card
 
-    private fun showCard(english: String, french: String, timings: String, error: Boolean) {
+    private fun showCard(english: String, french: String, timings: String, error: Boolean, words: WordCard? = null) {
         val c = card ?: return
+        wordCard = words
+        words?.baseTimings = timings
         cardEnglish.text = english
         cardEnglish.visibility = if (english.isEmpty()) View.GONE else View.VISIBLE
         cardFrench.text = french
@@ -522,6 +550,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         cardFrench.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (error) 15f else 19f)
         cardTimings.text = timings
         cardTimings.visibility = if (timings.isEmpty()) View.GONE else View.VISIBLE
+        if (words != null) renderHighlights()
 
         positionCard()
         c.animate().cancel()
@@ -532,6 +561,106 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
             runCatching { wm.addView(c, cardParams); cardShown = true }
         }
         scheduleCardFade()
+    }
+
+    // ---------------------------------------------------------------- tap a word (v0.3)
+
+    private fun wordHint(): String {
+        val shown = Prefs.wordHintCount(this)
+        if (shown >= 3) return ""
+        Prefs.setWordHintCount(this, shown + 1)
+        return "Tip: tap a word to see what it matches"
+    }
+
+    /** Taps on a word highlight it and its match; taps anywhere else on the card replay the audio. */
+    private inner class WordTouch(private val french: Boolean) : View.OnTouchListener {
+        private val slop = ViewConfiguration.get(this@BubbleService).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+
+        override fun onTouch(v: View, ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y }
+                MotionEvent.ACTION_UP -> {
+                    if (hypot(ev.x - downX, ev.y - downY) > slop) return true
+                    v.performClick()
+                    val wc = wordCard
+                    if (wc == null) { replay(); return true }
+                    val offset = (v as TextView).getOffsetForPosition(ev.x, ev.y)
+                    val tokens = if (french) wc.frenchTokens else wc.sourceTokens
+                    val idx = Words.at(tokens, offset)
+                    if (idx < 0) replay() else onWordTap(wc, french, idx)
+                }
+            }
+            return true
+        }
+    }
+
+    private fun onWordTap(wc: WordCard, french: Boolean, idx: Int) {
+        // Keep the card up while exploring.
+        main.removeCallbacks(fadeCard)
+        main.postDelayed(fadeCard, CARD_EXPLORE_MS)
+        val sameAgain = if (french) wc.selFrench == idx else wc.selSource == idx
+        wc.selFrench = if (french && !sameAgain) idx else -1
+        wc.selSource = if (!french && !sameAgain) idx else -1
+        if (wc.links == null && !wc.aligning && (wc.selFrench >= 0 || wc.selSource >= 0)) fetchLinks(wc)
+        renderHighlights()
+    }
+
+    /** One extra API call per card, only when the user first taps a word. Cached on the card. */
+    private fun fetchLinks(wc: WordCard) {
+        wc.aligning = true
+        Translator.alignAsync(
+            this, wc.sourceTokens.map { it.text }, wc.frenchTokens.map { it.text }, wc.language
+        ) { result ->
+            wc.aligning = false
+            result.onSuccess { wc.links = it }
+                .onFailure { wc.baseTimings = "Couldn't link words: ${it.message}" }
+            if (wordCard === wc && cardShown) renderHighlights()
+        }
+    }
+
+    private fun renderHighlights() {
+        val wc = wordCard ?: return
+        val links = wc.links
+        val frenchSel = mutableSetOf<Int>()
+        val sourceSel = mutableSetOf<Int>()
+        var frenchRel = emptySet<Int>()
+        var sourceRel = emptySet<Int>()
+        if (wc.selFrench >= 0) {
+            frenchSel += wc.selFrench
+            sourceRel = links?.get(wc.selFrench)?.toSet().orEmpty()
+        }
+        if (wc.selSource >= 0) {
+            sourceSel += wc.selSource
+            frenchRel = links?.filterValues { wc.selSource in it }?.keys.orEmpty()
+        }
+
+        cardFrench.text = highlight(cardFrench.text.toString(), wc.frenchTokens, frenchSel, frenchRel)
+        cardEnglish.text = highlight(cardEnglish.text.toString(), wc.sourceTokens, sourceSel, sourceRel)
+
+        val anySel = wc.selFrench >= 0 || wc.selSource >= 0
+        val status = when {
+            !anySel -> wc.baseTimings
+            wc.aligning -> "Linking words…"
+            links == null -> wc.baseTimings
+            sourceRel.isEmpty() && frenchRel.isEmpty() -> "No direct match for this word"
+            else -> ""
+        }
+        cardTimings.text = status
+        cardTimings.visibility = if (status.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun highlight(text: String, tokens: List<Token>, selected: Set<Int>, related: Set<Int>): CharSequence {
+        if (selected.isEmpty() && related.isEmpty()) return text
+        val sp = SpannableString(text)
+        fun mark(i: Int, color: Int) {
+            val t = tokens.getOrNull(i) ?: return
+            if (t.end <= text.length) sp.setSpan(BackgroundColorSpan(color), t.start, t.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        related.forEach { mark(it, RELATED_BG) }
+        selected.forEach { mark(it, SELECTED_BG) }
+        return sp
     }
 
     private fun positionCard() {

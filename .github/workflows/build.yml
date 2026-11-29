@@ -34,6 +34,8 @@ jobs:
       - name: Build signed release APK (SDK 37, fall back to 36)
         run: |
           chmod +x gradlew
+          PP_VERSION=$(grep '^ppVersion=' gradle.properties | cut -d= -f2)
+          echo "PP_VERSION=$PP_VERSION" >> "$GITHUB_ENV"
           if ./gradlew --no-daemon --stacktrace assembleRelease -PppSdk=37; then
             echo "PP_SDK=37" >> "$GITHUB_ENV"
           else
@@ -41,16 +43,16 @@ jobs:
             ./gradlew --no-daemon --stacktrace clean assembleRelease -PppSdk=36
             echo "PP_SDK=36" >> "$GITHUB_ENV"
           fi
-          cp app/build/outputs/apk/release/app-release.apk pocket-parrot-v0.2.apk
+          cp app/build/outputs/apk/release/app-release.apk "pocket-parrot-v$PP_VERSION.apk"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v0.2.${{ github.run_number }}"
-          gh release create "$TAG" pocket-parrot-v0.2.apk \
+          TAG="v$PP_VERSION.${{ github.run_number }}"
+          gh release create "$TAG" "pocket-parrot-v$PP_VERSION.apk" \
             --title "Pocket Parrot $TAG" \
-            --notes "Build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Compiled for Android SDK $PP_SDK. Download pocket-parrot-v0.2.apk below and install it over the previous version."
+            --notes "Build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Compiled for Android SDK $PP_SDK. Download pocket-parrot-v$PP_VERSION.apk below and install it over the previous version."
 
       - name: Keep only the 3 newest releases
         env:

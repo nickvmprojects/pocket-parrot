@@ -7,6 +7,7 @@ plugins {
 val ppSdk = (project.findProperty("ppSdk") as String?)?.toIntOrNull() ?: 36
 // Every CI run gets a higher versionCode, so each APK installs over the previous one.
 val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+val ppVersion = (project.findProperty("ppVersion") as String?) ?: "0.0"
 
 android {
     namespace = "com.nickvm.pocketparrot"
@@ -17,7 +18,7 @@ android {
         minSdk = 31
         targetSdk = ppSdk
         versionCode = runNumber
-        versionName = "0.2.$runNumber"
+        versionName = "$ppVersion.$runNumber"
     }
 
     signingConfigs {

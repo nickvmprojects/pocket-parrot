@@ -38,6 +38,9 @@ object Prefs {
     fun unregisterListener(c: Context, l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
         sp(c).unregisterOnSharedPreferenceChangeListener(l)
 
+    fun wordHintCount(c: Context) = sp(c).getInt("word_hint_count", 0)
+    fun setWordHintCount(c: Context, v: Int) = sp(c).edit().putInt("word_hint_count", v).apply()
+
     fun asked(c: Context, permission: String) = sp(c).getBoolean("asked_$permission", false)
     fun setAsked(c: Context, permission: String) = sp(c).edit().putBoolean("asked_$permission", true).apply()
 }
