@@ -122,7 +122,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     private var translationMs = 0L
 
     /** The companion currently shown as the bubble. */
-    private lateinit var active: Companion
+    private lateinit var active: CompanionModule
 
     // Changed from the settings screen while the bubble runs.
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -416,7 +416,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
 
     // ---------------------------------------------------------------- crew fan (v0.5)
 
-    private class FanMember(val companion: Companion, val view: ImageView)
+    private class FanMember(val companion: CompanionModule, val view: ImageView)
 
     private val fanMembers = mutableListOf<FanMember>()
     private var fanHover: FanMember? = null
@@ -491,7 +491,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     /** The fan member under the finger, or null (nothing, or back on the bubble). */
-    private fun fanMemberAt(ev: MotionEvent): Companion? {
+    private fun fanMemberAt(ev: MotionEvent): CompanionModule? {
         val b = bubble
         if (b != null) {
             val c = centerOnScreen(b)
@@ -520,7 +520,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     /** Makes [c] the bubble (~200 ms swap), remembers it, and starts listening right away. */
-    private fun selectCompanion(c: Companion) {
+    private fun selectCompanion(c: CompanionModule) {
         if (closing || !canSwitchCompanion()) return
         speaker?.stop()
         hideCard()

@@ -11,7 +11,7 @@ import android.os.SystemClock
  * To add a companion (notes, groceries…): implement this, add frames named
  * bubble_<id>_<frame>.png, and append it to [Crew.members].
  */
-interface Companion {
+interface CompanionModule {
     /** Stable id, saved in prefs to remember the active companion. */
     val id: String
     /** Spoken label (TalkBack) and on-screen name, e.g. "English to French". */
@@ -41,7 +41,7 @@ class TranslatorCompanion(
     override val label: String,
     override val inputLanguage: String,
     override val frames: Map<String, Int>,
-) : Companion {
+) : CompanionModule {
 
     override fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean) {
         host.setBubbleState(BubbleState.THINKING)
@@ -88,9 +88,9 @@ class TranslatorCompanion(
 
 /** The crew, as data. Order = order in the fan. */
 object Crew {
-    val members: List<Companion> = listOf(TranslatorCompanion.EN, TranslatorCompanion.PT)
+    val members: List<CompanionModule> = listOf(TranslatorCompanion.EN, TranslatorCompanion.PT)
 
-    fun get(id: String): Companion = members.firstOrNull { it.id == id } ?: members.first()
+    fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()
 
-    fun active(c: Context): Companion = get(Prefs.activeCompanion(c))
+    fun active(c: Context): CompanionModule = get(Prefs.activeCompanion(c))
 }

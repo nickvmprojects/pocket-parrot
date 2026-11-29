@@ -15,11 +15,11 @@ import kotlin.random.Random
 enum class BubbleState { IDLE, LISTENING, THINKING, SPEAKING, DONE, ERROR }
 
 /**
- * The floating character for the active [Companion]. One Handler-driven frame scheduler swaps
+ * The floating character for the active [CompanionModule]. One Handler-driven frame scheduler swaps
  * bitmaps per state (see HANDOFF_v0.2-bubble.md), plus a code-drawn mic badge while listening.
  * The language now comes from which companion is shown, so there's no EN/PT badge (v0.5).
  */
-class BubbleView(context: Context, companion: Companion) : View(context) {
+class BubbleView(context: Context, companion: CompanionModule) : View(context) {
 
     companion object {
         /** Decoded frames, shared across views and companion swaps. */
@@ -32,12 +32,12 @@ class BubbleView(context: Context, companion: Companion) : View(context) {
     private val density = resources.displayMetrics.density
     private fun dp(v: Float) = v * density
 
-    var companion: Companion = companion
+    var companion: CompanionModule = companion
         private set
 
     private var frames: Map<String, Bitmap> = load(companion)
 
-    private fun load(c: Companion) = c.frames.mapValues { bitmap(context, it.value) }
+    private fun load(c: CompanionModule) = c.frames.mapValues { bitmap(context, it.value) }
 
     private var current: Bitmap = frames.getValue("idle")
     private val frameHandler = Handler(Looper.getMainLooper())
@@ -100,7 +100,7 @@ class BubbleView(context: Context, companion: Companion) : View(context) {
     }
 
     /** Switches character instantly (frames for the current state). */
-    fun setCompanion(c: Companion) {
+    fun setCompanion(c: CompanionModule) {
         companion = c
         frames = load(c)
         val s = state
@@ -109,7 +109,7 @@ class BubbleView(context: Context, companion: Companion) : View(context) {
     }
 
     /** ~200 ms swap: shrink, change character, grow back. */
-    fun swapTo(c: Companion) {
+    fun swapTo(c: CompanionModule) {
         animate().cancel()
         animate().scaleX(0.4f).scaleY(0.4f).alpha(0.3f).setDuration(100).withEndAction {
             setCompanion(c)

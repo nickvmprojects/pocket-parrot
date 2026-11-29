@@ -16,7 +16,7 @@ A floating bubble for Android that turns what you say in English or Brazilian Po
 ## How it's built
 - Kotlin, no third-party libraries. Overlay owned by a foreground service (`microphone|mediaPlayback`) started from the visible app, so it keeps mic rights in the background.
 - Speech → text: Android `SpeechRecognizer` (on-device first, en-CA). Translation: Claude API (`claude-haiku-5-5`). Text → speech: Android TTS, `fr-CA`, with ducking audio focus.
-- Code layout: `BubbleService` is the shared host (overlay, crew fan, mic, TTS, Claude client, spend meter); each character is a `Companion` (`Companion.kt`, listed in `Crew`). Frames: `res/drawable-nodpi/bubble_<companion>_<frame>.png`.
+- Code layout: `BubbleService` is the shared host (overlay, crew fan, mic, TTS, Claude client, spend meter); each character is a `CompanionModule` (`Companion.kt`, listed in `Crew`). Frames: `res/drawable-nodpi/bubble_<companion>_<frame>.png`.
 - Every push to `main` builds a signed APK with GitHub Actions and publishes a Release (the 3 newest are kept).
 
 ## About the signing key
