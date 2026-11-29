@@ -36,6 +36,7 @@ class MainActivity : Activity(), Speaker.Listener {
     private lateinit var companionButton: Button
     private lateinit var spendSummary: TextView
     private lateinit var spendDetails: TextView
+    private lateinit var usageByCompanion: TextView
     private lateinit var githubResult: TextView
     private lateinit var waitingLine: TextView
     private lateinit var retryButton: Button
@@ -49,6 +50,7 @@ class MainActivity : Activity(), Speaker.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         speaker = Speaker(this, this)
+        Uploader.scheduleDaily(this)
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -118,7 +120,9 @@ class MainActivity : Activity(), Speaker.Listener {
                     "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. " +
                     "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over and starts listening " +
                     "(the blond kid translates English, the dark-haired kid translates Portuguese, the ginger kid with spiral glasses files ideas, " +
-                    "the kid with two pairs of glasses reviews waiting ideas). Let go anywhere else to cancel. " +
+                    "the kid with two pairs of glasses reviews waiting ideas, Sage in the green tuque and scarf keeps your journal, " +
+                    "and the kid with the big ? on his yellow tuque answers quick questions). Let go anywhere else to cancel. " +
+                    "While a Journal or Quick questions card is up, the bubble waits for it (Save/Discard, or ✕); the card moves with the bubble. " +
                     "To close: tap the bubble 7 times fast, drag it onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
             )
@@ -190,6 +194,18 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(numberField("Monthly budget ($)", Spend.budget(this)) { Spend.setBudget(this, it); refreshSpend() })
         col.addView(numberField("Price per million input tokens ($)", Spend.priceIn(this)) { Spend.setPriceIn(this, it); refreshSpend() })
         col.addView(numberField("Price per million output tokens ($)", Spend.priceOut(this)) { Spend.setPriceOut(this, it); refreshSpend() })
+        col.addView(numberField("Price per web search ($)", Spend.priceSearch(this)) { Spend.setPriceSearch(this, it); refreshSpend() })
+
+        // v0.9: usage per companion + the full log
+        col.addView(header("Usage by companion (this month)"))
+        usageByCompanion = text("", 14f)
+        col.addView(usageByCompanion)
+        col.addView(text("Every Claude call is logged on the phone. A weekly summary goes to the ideas repo as usage/<year>-W<week>.md.", 12f))
+        col.addView(button("Share usage log (CSV)") { shareUsage() })
+
+        // v0.9: questions log
+        col.addView(header("Quick questions"))
+        col.addView(button("Show recent questions") { showQuestions() })
         col.addView(text("Defaults: Claude Haiku 5.5, $0.10 in / $0.50 out (Nov 2026). Edit if Anthropic changes prices.", 12f))
     }
 
@@ -203,6 +219,33 @@ class MainActivity : Activity(), Speaker.Listener {
             }
         )
         spendDetails.text = Spend.details(this)
+        if (::usageByCompanion.isInitialized) {
+            usageByCompanion.text = Usage.monthLines(this).joinToString("\n").ifEmpty { "No Claude calls yet this month." }
+        }
+    }
+
+    private fun shareUsage() {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Pocket Parrot usage log (CSV)")
+            putExtra(Intent.EXTRA_TEXT, Usage.csv(this@MainActivity))
+        }
+        startActivity(Intent.createChooser(send, "Share usage log"))
+    }
+
+    private fun showQuestions() {
+        val items = QaLog.recent(this)
+        val body = if (items.isEmpty()) "No questions yet." else items.joinToString("\n\n") { e ->
+            val t = Usage.epochToLocal(e.optLong("createdAt")).toLocalDateTime().toString().replace('T', ' ').take(16)
+            "$t" + (if (e.optBoolean("lookedUp")) " · looked up" else "") +
+                "\nQ: " + e.optString("question") + "\nA: " + e.optString("answer")
+        }
+        val tv = text(body, 14f).apply { setTextIsSelectable(true); setPadding(dp(20), dp(12), dp(20), dp(12)) }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Recent questions (last 50)")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     private fun numberField(label: String, value: Double, onChange: (String) -> Unit): LinearLayout {
@@ -296,12 +339,16 @@ class MainActivity : Activity(), Speaker.Listener {
     private fun refreshWaiting() {
         val n = Notes.waiting(this)
         val ok = Notes.needsChoice(this)
+        val j = JournalStore.toUpload(this)
+        val q = QaLog.toUpload(this)
         waitingLine.text = listOfNotNull(
             if (n > 0) "Ideas waiting to upload: $n" else null,
             if (ok > 0) "Ideas waiting for your review: $ok (Idea reviewer)" else null,
+            if (j > 0) "Journal entries waiting to upload: $j" else null,
+            if (q > 0) "Questions waiting to upload: $q" else null,
         ).joinToString("\n")
-        waitingLine.visibility = if (n > 0 || ok > 0) View.VISIBLE else View.GONE
-        retryButton.visibility = if (n > 0) View.VISIBLE else View.GONE
+        waitingLine.visibility = if (n > 0 || ok > 0 || j > 0 || q > 0) View.VISIBLE else View.GONE
+        retryButton.visibility = if (n > 0 || j > 0 || q > 0) View.VISIBLE else View.GONE
     }
 
     private fun testGithub() {

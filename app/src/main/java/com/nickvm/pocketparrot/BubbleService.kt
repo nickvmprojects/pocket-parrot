@@ -164,7 +164,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         val p = companionCardParams ?: overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             flags = flags or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
         }.also { companionCardParams = it }
-        positionCard(p)
+        positionCard(p, content.height)
         if (old === content) {
             runCatching { wm.updateViewLayout(content, p) }
             return
@@ -172,6 +172,14 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         if (old != null) runCatching { wm.removeView(old) }
         companionCard = null
         runCatching { wm.addView(content, p); companionCard = content }
+    }
+
+    /** v0.9: the companion card moves with the bubble while it's dragged and snapped. */
+    private fun followCompanionCard() {
+        val v = companionCard ?: return
+        val p = companionCardParams ?: return
+        positionCard(p, v.height)
+        runCatching { wm.updateViewLayout(v, p) }
     }
 
     override fun dismissCompanionCard() {
@@ -212,6 +220,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         }
         if (started) return START_NOT_STICKY
         started = true
+        Uploader.scheduleDaily(this) // v0.9: weekly usage file + retries
 
         try {
             startForeground(
@@ -425,6 +434,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
                         bubbleParams.x = startX + dx.roundToInt()
                         bubbleParams.y = startY + dy.roundToInt()
                         wm.updateViewLayout(v, bubbleParams)
+                        followCompanionCard()
                         val near = isOverCloseTarget(ev)
                         closeTarget?.scaleX = if (near) 1.25f else 1f
                         closeTarget?.scaleY = if (near) 1.25f else 1f
@@ -646,6 +656,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
             addUpdateListener {
                 bubbleParams.x = it.animatedValue as Int
                 if (bubble != null) runCatching { wm.updateViewLayout(b, bubbleParams) }
+                followCompanionCard()
             }
             start()
         }
@@ -709,14 +720,19 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         }
         active.onInterrupt(this)
         hideCard()
+        beginListening()
+    }
+
+    /** The mic part of [startListening]. Returns false (with an error shown) if it couldn't start. */
+    private fun beginListening(): Boolean {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             showError("Microphone permission is off. Open Pocket Parrot to grant it.")
-            return
+            return false
         }
         val mode = getSystemService(AudioManager::class.java).mode
         if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
             showError("Mic is busy (call in progress)")
-            return
+            return false
         }
         speaker?.stop()
         lastFrench = null
@@ -724,6 +740,15 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         tStopTap = 0L
         setState(BubbleState.LISTENING)
         speech?.start(active.inputLanguage)
+        return true
+    }
+
+    /** v0.9: Quick questions "Ask more": listen while its card stays up. */
+    override fun listenForFollowUp(): Boolean {
+        if (closing || !running || speech == null) return false
+        if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return false
+        hideCard()
+        return beginListening()
     }
 
     private val recognizerWatchdog = Runnable {
@@ -747,6 +772,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         awaitingRecognition = false
         if (state == BubbleState.LISTENING) setState(BubbleState.IDLE)
         bubble?.announceForAccessibility("Stopped listening: didn't hear anything")
+        if (companionCard != null) active.onListeningEnded(this)
         notifyIdleSoon()
     }
 
@@ -788,6 +814,12 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     override fun onSpeechError(code: Int, message: String) {
         main.removeCallbacks(recognizerWatchdog)
         awaitingRecognition = false
+        if (companionCard != null) { // v0.9: a follow-up listen; the companion card stays, no translator card on top
+            setState(BubbleState.DONE)
+            bubble?.announceForAccessibility(message)
+            active.onListeningEnded(this)
+            return
+        }
         showError(message)
     }
 
@@ -1014,13 +1046,13 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         return sp
     }
 
-    private fun positionCard(cardParams: WindowManager.LayoutParams = this.cardParams) {
+    private fun positionCard(cardParams: WindowManager.LayoutParams = this.cardParams, cardH: Int = 0) {
         val s = screen()
         val cardW = min(s.width() - dp(24), dp(340))
         cardParams.width = cardW
         val onRight = bubbleParams.x + bubbleSize / 2 > s.width() / 2
         cardParams.x = if (onRight) s.width() - cardW - dp(8) else dp(8)
-        val below = bubbleParams.y + bubbleSize + dp(200) < s.height()
+        val below = bubbleParams.y + bubbleSize + maxOf(cardH, dp(200)) < s.height()
         if (below) {
             cardParams.gravity = Gravity.TOP or Gravity.START
             cardParams.y = bubbleParams.y + bubbleSize + dp(6)

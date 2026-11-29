@@ -15,6 +15,7 @@ object Translator {
     private const val ENDPOINT = "https://api.anthropic.com/v1/messages"
     const val MODEL = "claude-haiku-5-5"
     private const val TIMEOUT_MS = 10_000
+    private const val SEARCH_TIMEOUT_MS = 40_000
 
     private fun translatePrompt(source: String) =
         "You translate spoken $source from a learner into natural, standard Canadian French " +
@@ -35,6 +36,9 @@ object Translator {
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** Usage-log companion id for a translator call. */
+    private fun feature(language: String) = if (language == "pt") TranslatorCompanion.PT.id else TranslatorCompanion.EN.id
+
     private fun sourceName(language: String) = if (language == "pt") "Brazilian Portuguese" else "English"
 
     /** Runs on a background thread; [done] is called on the main thread. */
@@ -42,7 +46,9 @@ object Translator {
         val app = context.applicationContext
         val source = sourceName(language)
         Thread {
-            val result = runCatching { call(app, translatePrompt(source), text, maxTokens = 300) }
+            val result = runCatching {
+                Usage.withAction("translate") { call(app, feature(language), translatePrompt(source), text, maxTokens = 300) }
+            }
             main.post { done(result) }
         }.start()
     }
@@ -67,7 +73,7 @@ object Translator {
         }
         Thread {
             val result = runCatching {
-                val reply = call(app, ALIGN_PROMPT, user, maxTokens = 1500)
+                val reply = Usage.withAction("word_links") { call(app, feature(language), ALIGN_PROMPT, user, maxTokens = 1500) }
                 parseLinks(reply, sourceTokens.size, frenchTokens.size)
             }
             main.post { done(result) }
@@ -93,7 +99,22 @@ object Translator {
     // ------------------------------------------------------------------ HTTP
 
     /** Shared Claude call (also used by the note taker classifier). Runs on a background thread. */
-    internal fun call(context: Context, system: String, user: String, maxTokens: Int): String {
+    internal fun call(context: Context, feature: String, system: String, user: String, maxTokens: Int): String {
+        val messages = JSONArray().put(JSONObject().put("role", "user").put("content", user))
+        return chat(context, feature, system, messages, maxTokens, webSearch = false).text
+    }
+
+    /** v0.9: a reply plus how many web searches it used. */
+    class Reply(val text: String, val searches: Int)
+
+    /**
+     * v0.9: multi-turn call ([messages] = user/assistant turns), optionally with Claude's web
+     * search tool (at most [maxSearches] searches). Runs on a background thread.
+     */
+    internal fun chat(
+        context: Context, feature: String, system: String, messages: JSONArray, maxTokens: Int,
+        webSearch: Boolean, maxSearches: Int = 2,
+    ): Reply {
         val apiKey = Prefs.apiKey(context)
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
         // Shared monthly cap for every companion (see Spend).
@@ -104,7 +125,7 @@ object Translator {
         var thinkingOff = true
         repeat(3) {
             try {
-                return request(context, apiKey, system, user, maxTokens, temperature, thinkingOff)
+                return request(context, apiKey, feature, system, messages, maxTokens, temperature, thinkingOff, webSearch, maxSearches)
             } catch (e: SettingRejected) {
                 when (e.setting) {
                     "temperature" -> temperature = false
@@ -118,16 +139,22 @@ object Translator {
     private class SettingRejected(val setting: String) : Exception()
 
     private fun request(
-        context: Context, apiKey: String, system: String, user: String, maxTokens: Int,
-        withTemperature: Boolean, thinkingOff: Boolean,
-    ): String {
+        context: Context, apiKey: String, feature: String, system: String, messages: JSONArray, maxTokens: Int,
+        withTemperature: Boolean, thinkingOff: Boolean, webSearch: Boolean, maxSearches: Int,
+    ): Reply {
         val json = JSONObject()
             .put("model", MODEL)
             .put("max_tokens", maxTokens)
             .put("system", system)
-            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
+            .put("messages", messages)
         if (withTemperature) json.put("temperature", 0.2)
         if (thinkingOff) json.put("thinking", JSONObject().put("type", "disabled"))
+        if (webSearch) {
+            json.put("tools", JSONArray().put(
+                JSONObject().put("type", "web_search_20250305").put("name", "web_search").put("max_uses", maxSearches)
+            ))
+        }
+        val timeout = if (webSearch) SEARCH_TIMEOUT_MS else TIMEOUT_MS
         val body = json.toString()
 
         val conn = URL(ENDPOINT).openConnection() as HttpURLConnection
@@ -136,7 +163,7 @@ object Translator {
         try {
             conn.requestMethod = "POST"
             conn.connectTimeout = TIMEOUT_MS
-            conn.readTimeout = TIMEOUT_MS
+            conn.readTimeout = timeout
             conn.doOutput = true
             conn.setRequestProperty("x-api-key", apiKey)
             conn.setRequestProperty("anthropic-version", "2023-06-01")
@@ -146,7 +173,7 @@ object Translator {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
         } catch (e: SocketTimeoutException) {
-            throw TranslationException("Timed out (10 s). Check your connection.")
+            throw TranslationException("Timed out (${timeout / 1000} s). Check your connection.")
         } catch (e: IOException) {
             throw TranslationException("No connection to Claude. Check your internet.")
         } finally {
@@ -176,20 +203,26 @@ object Translator {
         }
 
         val reply = JSONObject(text)
-        // Billed whether or not the reply has text: add it to the spend meter.
+        // Billed whether or not the reply has text: add it to the spend meter and usage log.
         reply.optJSONObject("usage")?.let { u ->
             val input = u.optLong("input_tokens") + u.optLong("cache_creation_input_tokens") +
                 u.optLong("cache_read_input_tokens")
-            Spend.record(context, input, u.optLong("output_tokens"))
+            val searches = u.optJSONObject("server_tool_use")?.optInt("web_search_requests") ?: 0
+            Spend.record(context, feature, input, u.optLong("output_tokens"), searches)
         }
         val content = reply.optJSONArray("content") ?: JSONArray()
+        // With web search the answer comes as several text blocks between the search blocks.
+        var searches = 0
+        val sb = StringBuilder()
         for (i in 0 until content.length()) {
             val block = content.getJSONObject(i)
-            if (block.optString("type") == "text") {
-                val out = block.optString("text").trim()
-                if (out.isNotEmpty()) return out
+            when (block.optString("type")) {
+                "text" -> sb.append(block.optString("text"))
+                "server_tool_use" -> searches++
             }
         }
+        val out = sb.toString().trim()
+        if (out.isNotEmpty()) return Reply(out, searches)
         val stop = reply.optString("stop_reason", "unknown")
         throw TranslationException("Claude returned no text (stop reason: $stop).")
     }

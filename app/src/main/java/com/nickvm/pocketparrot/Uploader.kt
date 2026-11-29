@@ -20,6 +20,8 @@ import java.util.concurrent.Executors
  */
 object Uploader {
     private const val JOB_ID = 6001
+    /** v0.9: daily job (network) that refreshes the weekly usage file and retries anything queued. */
+    const val DAILY_JOB_ID = 6002
     private fun bubbleHandling(n: Notes.Note) = n.live && NoteTakerCompanion.handlingId == n.id
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "ideas-uploader") }
@@ -38,6 +40,19 @@ object Uploader {
             val r = runCatching { block(app) }
             main.post { done(r) }
         }
+    }
+
+    /** v0.9: the daily job, scheduled once (kept if already there). */
+    fun scheduleDaily(c: Context) {
+        val app = c.applicationContext
+        val js = app.getSystemService(JobScheduler::class.java) ?: return
+        if (js.getPendingJob(DAILY_JOB_ID) != null) return
+        val info = JobInfo.Builder(DAILY_JOB_ID, ComponentName(app, NoteUploadJob::class.java))
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+            .setPeriodic(24 * 3600 * 1000L)
+            .setPersisted(true)
+            .build()
+        runCatching { js.schedule(info) }
     }
 
     /** Schedules the background job (replaces any pending one). */
@@ -124,8 +139,20 @@ object Uploader {
                 error = Ideas.GitHubException("Couldn't file ideas (${e.javaClass.simpleName}).")
             }
         }
-        return Result(pushed, Notes.waiting(c), error, waitingForBubble)
+        // v0.9: journal entries, the questions log and the weekly usage file. Each is separate,
+        // so one failing doesn't stop the others; a token problem is reported once.
+        if (error?.authProblem != true) {
+            runCatching { JournalStore.push(c) }.onFailure { e -> if (error == null) error = asGitHub(e, "journal") }
+            runCatching { QaLog.push(c) }.onFailure { e -> if (error == null) error = asGitHub(e, "questions log") }
+            runCatching { Usage.pushWeeks(c) }.onFailure { e -> if (error == null) error = asGitHub(e, "usage") }
+        }
+        val remaining = Notes.waiting(c) + JournalStore.toUpload(c) + QaLog.toUpload(c)
+        return Result(pushed, remaining, error, waitingForBubble)
     }
+
+    private fun asGitHub(e: Throwable, what: String) =
+        e as? Ideas.GitHubException ?: Ideas.GitHubException("Couldn't upload the $what (${e.javaClass.simpleName}).")
+
 
     /** Haiku if possible; else the free fallback. Second = true if Haiku classified it. */
     fun classifyOrFallback(c: Context, text: String, list: Ideas.ProjectList): Pair<Ideas.Classification, Boolean> {
@@ -146,6 +173,11 @@ class NoteUploadJob : JobService() {
             // wrong token: notes stay queued until it works, or until Retry now in Settings).
             val onlyBubble = result != null && result.waitingForBubble && result.error == null
             val retry = !onlyBubble && (result == null || result.remaining > 0)
+            if (params.jobId == Uploader.DAILY_JOB_ID) {
+                jobFinished(params, false) // periodic: runs again tomorrow
+                if (retry) Uploader.schedule(this)
+                return@run
+            }
             jobFinished(params, retry)
             if (onlyBubble) Uploader.schedule(this, 65_000) // after this job has finished
         }

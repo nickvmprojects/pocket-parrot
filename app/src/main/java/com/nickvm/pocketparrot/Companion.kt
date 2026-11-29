@@ -46,6 +46,11 @@ interface CompanionModule {
      * opening a screen. Return true to skip listening.
      */
     fun onTapInstead(host: CompanionHost): Boolean = false
+    /**
+     * v0.9: listening ended without text (nothing heard, recognizer error) while this companion's
+     * card is up, e.g. a Quick questions follow-up.
+     */
+    fun onListeningEnded(host: CompanionHost) {}
     /** Small count shown on the bubble and in the fan (0 = none). Must be cheap: it's read on draw. */
     fun badge(c: Context): Int = 0
 
@@ -71,6 +76,12 @@ interface CompanionHost {
     /** Removes the companion card. If the bubble shows done/error, it goes back to idle. */
     fun dismissCompanionCard()
     fun haptic(confirm: Boolean)
+    /**
+     * v0.9: start listening for this companion without closing its card (Quick questions "Ask
+     * more"). Skips [CompanionModule.canStartListening] and [CompanionModule.onInterrupt].
+     * Returns false if listening couldn't start.
+     */
+    fun listenForFollowUp(): Boolean
     /** True when [c] is the bubble and it's idle with no card showing. */
     fun isIdleWith(c: CompanionModule): Boolean
 }
@@ -129,7 +140,10 @@ class TranslatorCompanion(
 /** The crew, as data. Order = order in the fan. */
 object Crew {
     val members: List<CompanionModule> =
-        listOf(TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion, ReviewerCompanion)
+        listOf(
+            TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion, ReviewerCompanion,
+            JournalCompanion, QuestionsCompanion,
+        )
 
     fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()
 

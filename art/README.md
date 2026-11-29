@@ -10,6 +10,7 @@ Everything needed to rebuild and edit the bubble characters, without the chat th
 | `parts.py` | Ask the layers where things are: masks, "is this on the hair in every frame?", safe spots, face edge. |
 | `notetaker.py` | Claude note taker frames (see project doc `ART_claude-note-taker-frames_v0.1.md`). |
 | `reviewer.py` | Idea reviewer frames (see `ART_idea-reviewer-frames_v0.1.md`). |
+| `crew_v09.py` | v0.9: Journal companion **Sage** (`bubble_jnl_*`) and Quick questions **Big "?"** (`bubble_qa_*`). `python3 crew_v09.py base out` (see `ART_crew-v0.9_v0.1.md`). |
 
 App frames are the 512 px outputs downscaled (Lanczos) to 264×264 as `app/src/main/res/drawable-nodpi/bubble_<id>_<frame>.png`.
 

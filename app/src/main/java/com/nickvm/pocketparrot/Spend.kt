@@ -17,6 +17,7 @@ object Spend {
     const val DEFAULT_PRICE_IN = 0.10   // $ per million input tokens (Claude Haiku 5.5, prompts ≤100K)
     const val DEFAULT_PRICE_OUT = 0.50  // $ per million output tokens
     const val DEFAULT_BUDGET = 1.00
+    const val DEFAULT_PRICE_SEARCH = 0.01 // $ per web search (v0.9: Quick questions "Look it up")
     const val BUDGET_REACHED = "Monthly budget reached. Claude features pause until the 1st (see Settings)."
 
     private val lock = Any()
@@ -25,16 +26,20 @@ object Spend {
 
     private fun monthKey(): String = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
 
-    class Month(val inputTokens: Long, val outputTokens: Long, val calls: Int)
+    class Month(val inputTokens: Long, val outputTokens: Long, val calls: Int, val searches: Int = 0)
 
     fun month(c: Context): Month {
         val p = sp(c)
         if (p.getString("month", "") != monthKey()) return Month(0, 0, 0)
-        return Month(p.getLong("in", 0), p.getLong("out", 0), p.getInt("calls", 0))
+        return Month(p.getLong("in", 0), p.getLong("out", 0), p.getInt("calls", 0), p.getInt("searches", 0))
     }
 
-    /** Called from the HTTP thread after every billed reply. */
-    fun record(c: Context, inputTokens: Long, outputTokens: Long) {
+    /**
+     * Called from the HTTP thread after every billed reply. v0.9: [feature] (the companion id) and
+     * the call's cost also go to the usage log ([Usage]), so spend can be reviewed per companion.
+     */
+    fun record(c: Context, feature: String, inputTokens: Long, outputTokens: Long, searches: Int = 0) {
+        val usd: Double
         synchronized(lock) {
             val m = month(c)
             sp(c).edit()
@@ -42,8 +47,11 @@ object Spend {
                 .putLong("in", m.inputTokens + inputTokens)
                 .putLong("out", m.outputTokens + outputTokens)
                 .putInt("calls", m.calls + 1)
+                .putInt("searches", m.searches + searches)
                 .commit()
+            usd = inputTokens * priceIn(c) / 1e6 + outputTokens * priceOut(c) / 1e6 + searches * priceSearch(c)
         }
+        runCatching { Usage.log(c, feature, Translator.MODEL, inputTokens, outputTokens, searches, usd) }
     }
 
     private fun num(c: Context, key: String, default: Double): Double =
@@ -52,6 +60,8 @@ object Spend {
     fun priceIn(c: Context) = num(c, "price_in", DEFAULT_PRICE_IN)
     fun priceOut(c: Context) = num(c, "price_out", DEFAULT_PRICE_OUT)
     fun budget(c: Context) = num(c, "budget", DEFAULT_BUDGET)
+    fun priceSearch(c: Context) = num(c, "price_search", DEFAULT_PRICE_SEARCH)
+    fun setPriceSearch(c: Context, v: String) = sp(c).edit().putString("price_search", v.trim()).apply()
     fun setPriceIn(c: Context, v: String) = sp(c).edit().putString("price_in", v.trim()).apply()
     fun setPriceOut(c: Context, v: String) = sp(c).edit().putString("price_out", v.trim()).apply()
     fun setBudget(c: Context, v: String) = sp(c).edit().putString("budget", v.trim()).apply()
@@ -68,7 +78,8 @@ object Spend {
 
     fun spentUsd(c: Context): Double {
         val m = month(c)
-        return m.inputTokens * priceIn(c) / 1e6 + m.outputTokens * priceOut(c) / 1e6 + remoteSpend(c)
+        return m.inputTokens * priceIn(c) / 1e6 + m.outputTokens * priceOut(c) / 1e6 +
+            m.searches * priceSearch(c) + remoteSpend(c)
     }
 
     fun fraction(c: Context): Double {
@@ -88,7 +99,8 @@ object Spend {
     fun details(c: Context): String {
         val m = month(c)
         return String.format(
-            Locale.US, "%d calls · %,d input + %,d output tokens", m.calls, m.inputTokens, m.outputTokens
+            Locale.US, "%d calls · %,d input + %,d output tokens · %d web searches",
+            m.calls, m.inputTokens, m.outputTokens, m.searches
         )
     }
 

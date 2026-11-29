@@ -119,7 +119,7 @@ object Ideas {
             projectsJson.toString() + "\n\nUse \"${list.fallback}\" if nothing fits. Reply with JSON only, no other text: " +
             "{\"project\": \"<id>\", \"summary\": \"<the idea in one line, max 70 characters, English>\", " +
             "\"confidence\": <0.0-1.0>, \"second\": \"<next most likely id, or null>\"}"
-        val reply = Translator.call(c, system, text, maxTokens = 150)
+        val reply = Usage.withAction("classify") { Translator.call(c, NoteTakerCompanion.id, system, text, maxTokens = 150) }
         val json = Regex("""\{[\s\S]*\}""").find(reply)?.value
         val o = json?.let { runCatching { JSONObject(it) }.getOrNull() }
             ?: return Classification(list.fallback, fallbackSummary(text), 0.0, null)
@@ -247,7 +247,7 @@ object Ideas {
      * doesn't exist yet (null = it must exist). Retries a changed-sha conflict (a chat edited the
      * file meanwhile) up to 3 times. Throws [GitHubException] if it couldn't.
      */
-    private fun updateFile(c: Context, file: String, message: String, create: (() -> String)?, change: (String) -> String) {
+    internal fun updateFile(c: Context, file: String, message: String, create: (() -> String)?, change: (String) -> String) {
         var lastError: GitHubException? = null
         repeat(4) {
             val get = http(c, "GET", path(file), null)
