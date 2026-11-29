@@ -36,6 +36,9 @@ class MainActivity : Activity(), Speaker.Listener {
     private lateinit var companionButton: Button
     private lateinit var spendSummary: TextView
     private lateinit var spendDetails: TextView
+    private lateinit var githubResult: TextView
+    private lateinit var waitingLine: TextView
+    private lateinit var retryButton: Button
     private lateinit var speaker: Speaker
     private val permissionRows = mutableListOf<PermissionRow>()
 
@@ -113,7 +116,7 @@ class MainActivity : Activity(), Speaker.Listener {
                 "Tap the bubble and speak. Tap again to hear it in French. " +
                     "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. " +
                     "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over and starts listening " +
-                    "(the blond kid translates English, the dark-haired kid translates Portuguese). Let go anywhere else to cancel. " +
+                    "(the blond kid translates English, the dark-haired kid translates Portuguese, the ginger kid with spiral glasses files ideas). Let go anywhere else to cancel. " +
                     "To close: tap the bubble 7 times fast, drag it onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
             )
@@ -131,6 +134,40 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(text("You can also hold the bubble and slide onto another companion.", 12f))
         col.addView(toggle("Text only (no audio)", Prefs.textOnly(this)) { Prefs.setTextOnly(this, it) })
         col.addView(toggle("Show timings", Prefs.showTimings(this)) { Prefs.setShowTimings(this, it) })
+
+        // Claude note taker (v0.6): files spoken ideas into the private repo nickvmprojects/ideas
+        col.addView(header("Claude note taker"))
+        col.addView(
+            text(
+                "Hold the bubble and slide to the kid with spiral glasses, then say an idea for one of your projects. " +
+                    "Claude picks the project and it's filed in GitHub (${Ideas.REPO}). Ideas are saved on the phone first " +
+                    "and upload by themselves when you're back online.",
+                13f
+            )
+        )
+        col.addView(EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "GitHub token (github_pat_…)"
+            contentDescription = "GitHub token"
+            isSingleLine = true
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            setText(SecureStore.githubToken(this@MainActivity))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    SecureStore.setGithubToken(this@MainActivity, s?.toString().orEmpty())
+                }
+            })
+        })
+        col.addView(text("Fine-grained token for only ${Ideas.REPO}, Contents: read and write. Stored encrypted on this phone.", 12f))
+        col.addView(button("Test GitHub connection") { testGithub() })
+        githubResult = text("", 15f)
+        col.addView(githubResult)
+        waitingLine = text("", 15f, bold = true)
+        col.addView(waitingLine)
+        retryButton = button("Retry now") { retryUploads() }
+        col.addView(retryButton)
 
         // Spend meter (shared by every companion)
         col.addView(header("Claude spend"))
@@ -215,6 +252,7 @@ class MainActivity : Activity(), Speaker.Listener {
         startButton.text = if (BubbleService.running) "Stop bubble" else "Start bubble"
         companionButton.text = "Companion: " + Crew.active(this).label + "  ·  tap to switch"
         refreshSpend()
+        refreshWaiting()
     }
 
     // ---------------------------------------------------------------- actions
@@ -247,6 +285,40 @@ class MainActivity : Activity(), Speaker.Listener {
             }.onFailure {
                 testResult.text = "✗ ${it.message}"
             }
+        }
+    }
+
+    private fun refreshWaiting() {
+        val n = Notes.waiting(this)
+        waitingLine.text = "Ideas waiting to upload: $n"
+        waitingLine.visibility = if (n > 0) View.VISIBLE else View.GONE
+        retryButton.visibility = if (n > 0) View.VISIBLE else View.GONE
+    }
+
+    private fun testGithub() {
+        githubResult.text = "Checking…"
+        Uploader.run(this, { Ideas.testConnection(it) }) { r ->
+            if (isDestroyed) return@run
+            githubResult.text = r.getOrElse { "✗ ${it.message}" }
+        }
+    }
+
+    private fun retryUploads() {
+        retryButton.isEnabled = false
+        githubResult.text = "Uploading…"
+        Uploader.run(this, { Uploader.processQueue(it) }) { r ->
+            if (isDestroyed) return@run
+            retryButton.isEnabled = true
+            val res = r.getOrNull()
+            githubResult.text = when {
+                res == null -> "✗ ${r.exceptionOrNull()?.message}"
+                res.error != null -> "✗ ${res.error.message}" + if (res.pushed > 0) " (${res.pushed} filed)" else ""
+                res.pushed > 0 -> "Filed ${res.pushed} ✓"
+                res.remaining > 0 -> "Still waiting (offline, or the bubble is still handling one)."
+                else -> "Nothing waiting ✓"
+            }
+            if (res == null || res.remaining > 0) Uploader.schedule(this)
+            refreshWaiting()
         }
     }
 

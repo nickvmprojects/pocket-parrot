@@ -81,6 +81,12 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
             micAnim.cancel()
             micAlpha = 1f
         }
+        val loop = companion.loops[s]
+        if (loop != null && loop.isNotEmpty()) {
+            playLoop(loop, 0)
+            updateDescription()
+            return
+        }
         when (s) {
             BubbleState.IDLE -> { show("idle"); scheduleBlink() }
             BubbleState.LISTENING -> {
@@ -157,6 +163,12 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
                 scheduleBlink()
             }, 120)
         }, Random.nextLong(3_000, 6_001))
+    }
+
+    /** Companion-defined loop (e.g. the note taker's spinning spirals). */
+    private fun playLoop(names: List<String>, i: Int) {
+        show(names[i % names.size])
+        frameHandler.postDelayed({ playLoop(names, i + 1) }, CompanionModule.LOOP_FRAME_MS)
     }
 
     private fun alternateListening(second: Boolean) {

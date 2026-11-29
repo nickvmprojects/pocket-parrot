@@ -20,8 +20,22 @@ interface CompanionModule {
     val inputLanguage: String
     /** Frame name -> drawable. Keys: idle, blink, listen1, listen2, speak2, speak3, think, done, error. */
     val frames: Map<String, Int>
+    /**
+     * Optional frame loops per state (e.g. LISTENING -> listen1, listenSpin2, …), played at
+     * [LOOP_FRAME_MS] per frame instead of the default animation for that state.
+     */
+    val loops: Map<BubbleState, List<String>> get() = emptyMap()
     /** Called with the recognized text once the user stops talking. */
     fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean)
+    /**
+     * The host is about to start listening, open the fan, close, or switch away. A companion
+     * with a pending card resolves it here (e.g. the note taker applies its timeout choice).
+     */
+    fun onInterrupt(host: CompanionHost) {}
+
+    companion object {
+        const val LOOP_FRAME_MS = 130L
+    }
 }
 
 /** What a companion may ask of the host. */
@@ -33,6 +47,14 @@ interface CompanionHost {
     fun showError(message: String, english: String = "")
     /** Shows the word card for a translation and speaks it (shared translator card). */
     fun presentTranslation(source: String, french: String, language: String, endedEarly: Boolean, translationMs: Long)
+    /**
+     * Shows a companion-owned card under/above the bubble (its own overlay window). It stays
+     * until [dismissCompanionCard]; the companion controls its lifetime.
+     */
+    fun showCompanionCard(content: android.view.View)
+    /** Removes the companion card. If the bubble shows done/error, it goes back to idle. */
+    fun dismissCompanionCard()
+    fun haptic(confirm: Boolean)
 }
 
 /** Translator: speech in [inputLanguage] -> spoken Canadian French. */
@@ -88,7 +110,7 @@ class TranslatorCompanion(
 
 /** The crew, as data. Order = order in the fan. */
 object Crew {
-    val members: List<CompanionModule> = listOf(TranslatorCompanion.EN, TranslatorCompanion.PT)
+    val members: List<CompanionModule> = listOf(TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion)
 
     fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()
 

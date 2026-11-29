@@ -92,7 +92,8 @@ object Translator {
 
     // ------------------------------------------------------------------ HTTP
 
-    private fun call(context: Context, system: String, user: String, maxTokens: Int): String {
+    /** Shared Claude call (also used by the note taker classifier). Runs on a background thread. */
+    internal fun call(context: Context, system: String, user: String, maxTokens: Int): String {
         val apiKey = Prefs.apiKey(context)
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
         // Shared monthly cap for every companion (see Spend).

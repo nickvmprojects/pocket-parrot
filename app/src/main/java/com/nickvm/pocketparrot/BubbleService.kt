@@ -129,6 +129,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         if (key == "active_companion") {
             val c = Crew.active(this)
             if (c.id != active.id && state != BubbleState.LISTENING && state != BubbleState.THINKING) {
+                active.onInterrupt(this)
                 active = c
                 bubble?.swapTo(c)
             }
@@ -140,6 +141,41 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     override val context: Context get() = this
     override fun isAlive() = running && !closing
     override fun setBubbleState(s: BubbleState) = setState(s)
+
+    override fun haptic(confirm: Boolean) {
+        bubble?.performHapticFeedback(
+            if (confirm) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CLOCK_TICK
+        )
+    }
+
+    // ---------------------------------------------------------------- companion card (v0.6)
+
+    private var companionCard: View? = null
+    private var companionCardParams: WindowManager.LayoutParams? = null
+
+    override fun showCompanionCard(content: View) {
+        if (closing || !running) return
+        hideCard() // the translator card and a companion card never show together
+        val old = companionCard
+        val p = companionCardParams ?: overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        }.also { companionCardParams = it }
+        positionCard(p)
+        if (old === content) {
+            runCatching { wm.updateViewLayout(content, p) }
+            return
+        }
+        if (old != null) runCatching { wm.removeView(old) }
+        companionCard = null
+        runCatching { wm.addView(content, p); companionCard = content }
+    }
+
+    override fun dismissCompanionCard() {
+        val v = companionCard ?: return
+        companionCard = null
+        runCatching { wm.removeView(v) }
+        if (state == BubbleState.DONE || state == BubbleState.ERROR) setState(BubbleState.IDLE)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -181,6 +217,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     override fun onDestroy() {
+        if (::active.isInitialized) runCatching { active.onInterrupt(this) } // note taker: file its pending card
         running = false
         Prefs.unregisterListener(this, prefsListener)
         main.removeCallbacksAndMessages(null)
@@ -189,6 +226,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         speaker?.shutdown()
         removeCard()
         hideCloseTarget()
+        companionCard?.let { runCatching { wm.removeView(it) } }
+        companionCard = null
         bubble?.let { runCatching { wm.removeView(it) } }
         bubble = null
         super.onDestroy()
@@ -433,6 +472,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         closeFan()
         val others = Crew.members.filter { it.id != active.id }
         if (others.isEmpty()) return
+        active.onInterrupt(this)
         hideCard()
         val size = dp(60)
         val s = screen()
@@ -596,6 +636,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         while (recentTaps.isNotEmpty() && now - recentTaps.first() > FAST_CLOSE_WINDOW_MS) recentTaps.removeFirst()
         if (recentTaps.size < FAST_CLOSE_TAPS) return false
         recentTaps.clear()
+        active.onInterrupt(this)
         closing = true
         main.removeCallbacks(recognizerWatchdog)
         speech?.cancel()
@@ -624,6 +665,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     private fun startListening() {
+        active.onInterrupt(this)
         hideCard()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             showError("Microphone permission is off. Open Pocket Parrot to grant it.")
@@ -914,7 +956,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         return sp
     }
 
-    private fun positionCard() {
+    private fun positionCard(cardParams: WindowManager.LayoutParams = this.cardParams) {
         val s = screen()
         val cardW = min(s.width() - dp(24), dp(340))
         cardParams.width = cardW
