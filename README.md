@@ -8,10 +8,10 @@ A floating bubble for Android that turns what you say in English or Brazilian Po
 1. Install the `pocket-parrot-v….apk` from the latest release (allow your browser to install unknown apps the first time).
 2. Open the app, paste your Claude API key, tap **Test**.
 3. Grant the four permissions, then tap **Start bubble**.
-4. Tap the bubble, speak, tap again. It says it back in French and shows a card.
+4. Tap the bubble, speak, tap again. It keeps listening through pauses until your second tap (grey mic with "…" = it can't hear you; after 15 s of silence it stops by itself). It says it back in French and shows a card. Error cards have a ✕ to close them.
 5. Switch companion: hold the bubble, the crew fans out; slide onto one and let go. It takes over and starts listening. The blond kid translates English, the dark-haired kid translates Portuguese. (TalkBack: "Switch companion" action.)
 6. Close: tap the bubble 7 times fast, drag it onto the ✕, or tap **Stop** in the notification. After a reboot, open the app and tap Start again.
-7. **Claude note taker** (ginger kid, spiral glasses): switch to him and say an idea for one of your projects. Claude picks the project, a card shows it (Confirm · Change · Undo, auto-confirms after 6 s), and it's added under "Pending" in that project's file in the private repo `nickvmprojects/ideas`. Needs a fine-grained GitHub token for only that repo (Contents: read and write) in Settings. Ideas are saved on the phone first and upload by themselves when you're back online.
+7. **Claude note taker** (ginger kid, spiral glasses): switch to him and say an idea for one of your projects. Claude picks the project, a card shows it (Confirm · Change · Undo; tap a button twice; nothing is filed until you choose), and it's added under "Pending" in that project's file in the private repo `nickvmprojects/ideas`. Needs a fine-grained GitHub token for only that repo (Contents: read and write) in Settings. Ideas are saved on the phone first and upload by themselves when you're back online.
 8. Settings shows this month's Claude spend against a $1.00 budget (all companions combined). At 100% Claude features pause until the 1st. Also set a spend limit in the Anthropic Console.
 
 ## How it's built

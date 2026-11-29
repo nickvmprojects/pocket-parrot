@@ -2,6 +2,7 @@ package com.nickvm.pocketparrot
 
 import android.content.Context
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -10,10 +11,11 @@ import android.text.Spanned
 import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -21,10 +23,15 @@ import android.widget.TextView
 import kotlin.math.roundToInt
 
 /**
- * The Claude note taker (v0.6): say an idea for one of Nicholas's projects; Haiku picks the
- * project; after Confirm (or the 6 s auto-confirm) it's filed under "## Pending" in that
- * project's file in nickvmprojects/ideas. Notes are saved locally first and never lost
- * (see [Notes], [Uploader]). Spec: HANDOFF_v0.6-claude-note-taker.md.
+ * The Claude note taker: say an idea for one of Nicholas's projects; Haiku picks the project;
+ * once he confirms it on the card it's filed under "## Pending" in that project's file in
+ * nickvmprojects/ideas. Notes are saved locally first and never lost (see [Notes], [Uploader]).
+ *
+ * v0.7: nothing is filed without his choice (no auto-confirm). Every card button needs two taps
+ * (first tap highlights it, second does it; one activation with TalkBack). While a card waits,
+ * the bubble won't start a new note. Ideas classified later (said offline, or left waiting when
+ * the bubble closed) come back as cards when the note taker is idle.
+ * Spec: HANDOFF_v0.6-claude-note-taker.md, changes in HANDOFF_v0.7.md.
  */
 object NoteTakerCompanion : CompanionModule {
     override val id = "claude_note_taker"
@@ -54,11 +61,13 @@ object NoteTakerCompanion : CompanionModule {
         BubbleState.THINKING to listOf("think", "thinkSpin2", "thinkSpin3", "thinkSpin4"),
     )
 
-    private const val AUTO_CONFIRM_MS = 6_000L
+    private const val ARM_MS = 3_000L
     private const val FILED_VISIBLE_MS = 2_500L
     private const val SAVED_VISIBLE_MS = 4_000L
-    private const val PROBLEM_VISIBLE_MS = 6_000L
+    private const val PROBLEM_VISIBLE_MS = 8_000L
     private const val DISCARDED_VISIBLE_MS = 1_000L
+    private const val ARMED_BG = 0xFFFFB74D.toInt()
+    private const val ARMED_TEXT = 0xFF202124.toInt()
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -70,9 +79,13 @@ object NoteTakerCompanion : CompanionModule {
     var handlingId: String? = null
         private set
 
+    /** Last host seen, so ideas classified by the background job can come back as cards. */
+    private var lastHost: CompanionHost? = null
+
     // ------------------------------------------------------------------ speech -> note
 
     override fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean) {
+        lastHost = host
         val c = host.context
         // Saved before any network call: never lose a note.
         val note = runCatching { Notes.add(c, text, live = true) }.getOrElse {
@@ -80,13 +93,13 @@ object NoteTakerCompanion : CompanionModule {
             return
         }
         handlingId = note.id
-        Uploader.schedule(c, 90_000) // safety net if the app dies before this note is filed
+        Uploader.schedule(c, 90_000) // safety net if the app dies before this note is classified
         if (!Ideas.online(c)) {
             handlingId = null
-            Notes.update(c, note.id) { it.live = false } // the background job classifies and files it
+            Notes.update(c, note.id) { it.live = false } // classified when the network is back
             Uploader.schedule(c)
             host.setBubbleState(BubbleState.DONE)
-            showMessageCard(host, text, "Saved — will file when online", SAVED_VISIBLE_MS, problem = false)
+            showMessageCard(host, text, "Saved — I'll ask you to confirm it when you're back online", SAVED_VISIBLE_MS, problem = false)
             return
         }
         host.setBubbleState(BubbleState.THINKING) // spirals spin
@@ -105,12 +118,36 @@ object NoteTakerCompanion : CompanionModule {
                 } ?: return@post
                 if (!host.isAlive()) {
                     if (handlingId == note.id) handlingId = null
-                    Uploader.schedule(c)
-                    return@post
+                    return@post // still CLASSIFIED: its card comes back next time
                 }
                 showDecisionCard(host, updated, list)
             }
         }.start()
+    }
+
+    /** The bubble is idle on the note taker: show the oldest idea still waiting for a choice. */
+    override fun onIdle(host: CompanionHost) {
+        lastHost = host
+        if (card != null || handlingId != null) return
+        val c = host.context
+        val next = Notes.nextNeedingChoice(c) ?: return
+        val n = Notes.update(c, next.id) { it.live = true } ?: return
+        showDecisionCard(host, n, Ideas.cachedProjects(c))
+    }
+
+    /** The background job classified ideas (back online): offer them if the bubble is idle here. */
+    fun onQueueChanged() {
+        val h = lastHost ?: return
+        if (h.isIdleWith(this)) onIdle(h)
+    }
+
+    override fun canStartListening(host: CompanionHost): Boolean = card?.deciding != true
+
+    override fun onBlocked(host: CompanionHost) {
+        val nc = card ?: return
+        host.haptic(confirm = false)
+        setStatus(nc, "Choose Confirm, Change or Undo first", 0xFFFFB74D.toInt())
+        nc.frame.announceForAccessibility("Choose Confirm, Change or Undo first")
     }
 
     // ------------------------------------------------------------------ the card
@@ -118,26 +155,59 @@ object NoteTakerCompanion : CompanionModule {
     /** The card currently shown (null = none). Callbacks check it's still theirs before touching UI. */
     private var card: NoteCard? = null
 
-    private class NoteCard(val root: CardLayout, val noteId: String?) {
+    private class NoteCard(val root: LinearLayout, val frame: FrameLayout, val noteId: String?) {
         var deciding = false        // Confirm/Change/Undo still possible
-        var lowConfidence = false
-        var defaultProject = ""     // what the timeout files to
-        var timeout: Runnable? = null
         var fade: Runnable? = null
-        var bar: View? = null
         var buttons: View? = null
         var chips: View? = null
         var picker: View? = null
+        var close: View? = null
         lateinit var line1: TextView
         lateinit var status: TextView
+        // Two-tap buttons: the one currently highlighted, and how to restore it.
+        var armed: TextView? = null
+        var armedText: CharSequence = ""
+        var armedBg: Drawable? = null
+        var armedColor = 0
+        val disarm = Runnable { NoteTakerCompanion.disarmNow(this) }
     }
 
-    /** Card root that pauses the auto-confirm countdown as soon as it's touched. */
-    private class CardLayout(context: Context) : LinearLayout(context) {
-        var onFirstTouch: (() -> Unit)? = null
-        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) onFirstTouch?.invoke()
-            return super.dispatchTouchEvent(ev)
+    private fun disarmNow(nc: NoteCard) {
+        val v = nc.armed ?: return
+        nc.armed = null
+        main.removeCallbacks(nc.disarm)
+        v.text = nc.armedText
+        v.background = nc.armedBg
+        v.setTextColor(nc.armedColor)
+    }
+
+    /**
+     * Two taps to act: the first highlights the button ("Tap again"), the second does it. Another
+     * button moves the highlight; it clears after 3 s. With TalkBack, one activation is enough
+     * (TalkBack already needs select + double-tap).
+     */
+    private fun twoTap(host: CompanionHost, nc: NoteCard, v: TextView, armedLabel: String, action: () -> Unit) {
+        v.setOnClickListener {
+            if (card !== nc || !nc.deciding) return@setOnClickListener
+            if (talkBackOn(host.context) || nc.armed === v) {
+                disarmNow(nc)
+                action()
+                return@setOnClickListener
+            }
+            disarmNow(nc)
+            nc.armed = v
+            nc.armedText = v.text
+            nc.armedBg = v.background
+            nc.armedColor = v.currentTextColor
+            v.text = armedLabel
+            v.setTextColor(ARMED_TEXT)
+            v.background = GradientDrawable().apply {
+                cornerRadius = dp(host.context, 22).toFloat()
+                setColor(ARMED_BG)
+                setStroke(dp(host.context, 2), 0xFFFFFFFF.toInt())
+            }
+            host.haptic(confirm = false)
+            main.postDelayed(nc.disarm, ARM_MS)
         }
     }
 
@@ -146,13 +216,42 @@ object NoteTakerCompanion : CompanionModule {
     private fun talkBackOn(c: Context): Boolean =
         c.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
 
-    private fun newCardRoot(c: Context) = CardLayout(c).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(c, 16).toFloat()
-            setColor(0xEE202124.toInt())
+    /** Card shell: a column inside a rounded frame; error cards also get a ✕ (top-right). */
+    private fun newCard(host: CompanionHost, noteId: String?, withClose: Boolean): NoteCard {
+        val c = host.context
+        val col = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10))
         }
+        val frame = FrameLayout(c).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(c, 16).toFloat()
+                setColor(0xEE202124.toInt())
+            }
+            addView(col)
+        }
+        val nc = NoteCard(col, frame, noteId)
+        if (withClose) addCloseButton(host, nc)
+        return nc
+    }
+
+    /** Small ✕ with a full-size (48 dp) touch area. Single tap: closing an error can't do harm. */
+    private fun addCloseButton(host: CompanionHost, nc: NoteCard) {
+        if (nc.close != null) return
+        val c = host.context
+        nc.root.setPadding(dp(c, 14), dp(c, 10), dp(c, 44), dp(c, 10))
+        val x = TextView(c).apply {
+            text = "✕"
+            contentDescription = "Close"
+            setTextColor(0xFFE8EAED.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { if (card === nc) closeCard(host, dismiss = true) }
+        }
+        nc.frame.addView(x, FrameLayout.LayoutParams(dp(c, 48), dp(c, 48), Gravity.TOP or Gravity.END))
+        nc.close = x
     }
 
     private fun text(c: Context, sp: Float, color: Int, bold: Boolean = false) = TextView(c).apply {
@@ -161,7 +260,7 @@ object NoteTakerCompanion : CompanionModule {
         if (bold) typeface = Typeface.DEFAULT_BOLD
     }
 
-    private fun pill(c: Context, label: String, description: String, primary: Boolean, onClick: () -> Unit) =
+    private fun pill(c: Context, label: String, description: String, primary: Boolean) =
         TextView(c).apply {
             text = label
             contentDescription = description
@@ -174,14 +273,15 @@ object NoteTakerCompanion : CompanionModule {
             setPadding(dp(c, 14), 0, dp(c, 14), 0)
             background = GradientDrawable().apply {
                 cornerRadius = dp(c, 22).toFloat()
-                if (primary) setColor(0xFFFFB74D.toInt()) else {
+                if (primary) {
+                    setColor(0xFF81C995.toInt())
+                } else {
                     setColor(0x33FFFFFF)
                     setStroke(dp(c, 1), 0x66FFFFFF)
                 }
             }
             isClickable = true
             isFocusable = true
-            setOnClickListener { onClick() }
         }
 
     private fun row(c: Context) = LinearLayout(c).apply {
@@ -205,34 +305,37 @@ object NoteTakerCompanion : CompanionModule {
         return sb
     }
 
-    /** Card with Confirm · Change · Undo (or guess chips when Haiku isn't sure). */
+    /** Card with Confirm · Change · Undo (or guess chips when Haiku isn't sure). Waits for a choice. */
     private fun showDecisionCard(host: CompanionHost, note: Notes.Note, list: Ideas.ProjectList) {
         val c = host.context
         closeCard(host, dismiss = false)
-        val root = newCardRoot(c)
-        val nc = NoteCard(root, note.id)
+        val nc = newCard(host, note.id, withClose = false)
+        val root = nc.root
         nc.deciding = true
-        nc.lowConfidence = !note.unclassified && note.confidence < Ideas.LOW_CONFIDENCE
-        nc.defaultProject = if (nc.lowConfidence) list.fallback else note.project
+        handlingId = note.id
         card = nc
+        val lowConfidence = !note.unclassified && note.confidence < Ideas.LOW_CONFIDENCE
 
         nc.line1 = text(c, 17f, 0xFFFFFFFF.toInt())
-        if (nc.lowConfidence) {
+        if (lowConfidence) {
             nc.line1.text = "Which project? · " + note.summary
             val chipRow = row(c)
             val guesses = listOfNotNull(note.project.takeIf { it != list.fallback }, note.second)
                 .distinct().take(2)
             guesses.forEach { g ->
                 val name = list.name(g)
-                chipRow.addView(spaced(pill(c, name, "File to $name", primary = false) { confirm(host, nc, g) }, c))
+                val chip = pill(c, name, "File to $name", primary = false)
+                twoTap(host, nc, chip, "Tap again") { confirm(host, nc, g) }
+                chipRow.addView(spaced(chip, c))
             }
-            chipRow.addView(pill(c, "Unsorted", "File to Unsorted", primary = false) { confirm(host, nc, list.fallback) })
-            val scroller = HorizontalScrollView(c).apply {
+            val unsorted = pill(c, "Unsorted", "File to Unsorted", primary = false)
+            twoTap(host, nc, unsorted, "Tap again") { confirm(host, nc, list.fallback) }
+            chipRow.addView(unsorted)
+            nc.chips = HorizontalScrollView(c).apply {
                 isHorizontalScrollBarEnabled = false
                 setPadding(0, dp(c, 6), 0, 0)
                 addView(chipRow)
             }
-            nc.chips = scroller
         } else {
             nc.line1.text = destination(list.name(note.project), note.summary)
         }
@@ -247,6 +350,7 @@ object NoteTakerCompanion : CompanionModule {
         val notes = listOf(
             if (note.unclassified) "Unclassified: Claude couldn't sort it (offline, budget or error)." else "",
             Spend.warningLine(c),
+            if (talkBackOn(c)) "" else "Tap a button twice to choose.",
         ).filter { it.isNotEmpty() }
         nc.status.text = notes.joinToString("\n")
         nc.status.visibility = if (notes.isEmpty()) View.GONE else View.VISIBLE
@@ -254,59 +358,37 @@ object NoteTakerCompanion : CompanionModule {
 
         val buttons = row(c).apply { setPadding(0, dp(c, 8), 0, 0) }
         val destName = list.name(note.project)
-        if (!nc.lowConfidence) {
-            buttons.addView(spaced(pill(c, "Confirm", "Confirm: file to $destName", primary = true) {
-                confirm(host, nc, note.project)
-            }, c))
+        if (!lowConfidence) {
+            val confirmBtn = pill(c, "Confirm", "Confirm: file to $destName", primary = true)
+            twoTap(host, nc, confirmBtn, "Tap again") { confirm(host, nc, note.project) }
+            buttons.addView(spaced(confirmBtn, c))
         }
-        buttons.addView(spaced(pill(c, "Change", "Change project", primary = false) { openPicker(host, nc, list) }, c))
-        buttons.addView(pill(c, "Undo", "Undo: discard this idea", primary = false) { undo(host, nc) })
-        nc.buttons = buttons
-        root.addView(buttons)
-
-        val talkBack = talkBackOn(c)
-        if (!talkBack) {
-            // Thin countdown bar (decorative, not announced).
-            val bar = View(c).apply {
-                setBackgroundColor(0xFFFFB74D.toInt())
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 3)).apply {
-                    topMargin = dp(c, 8)
-                }
-                pivotX = 0f
-            }
-            nc.bar = bar
-            root.addView(bar)
-            val t = Runnable { if (card === nc && nc.deciding) confirm(host, nc, nc.defaultProject) }
-            nc.timeout = t
-            main.postDelayed(t, AUTO_CONFIRM_MS)
-            bar.animate().scaleX(0f).setDuration(AUTO_CONFIRM_MS).setInterpolator(android.view.animation.LinearInterpolator()).start()
-            root.onFirstTouch = { pauseCountdown(nc) }
+        val change = pill(c, "Change", "Change project", primary = false)
+        twoTap(host, nc, change, "Tap again") { openPicker(host, nc, list) }
+        buttons.addView(spaced(change, c))
+        val undoBtn = pill(c, "Undo", "Undo: discard this idea", primary = false)
+        twoTap(host, nc, undoBtn, "Tap again") { undo(host, nc) }
+        buttons.addView(undoBtn)
+        nc.buttons = HorizontalScrollView(c).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(buttons)
         }
+        root.addView(nc.buttons)
 
         host.setBubbleState(BubbleState.DONE)
-        host.showCompanionCard(root)
-        val spoken = if (nc.lowConfidence) "Idea: ${note.summary}. Not sure which project. Pick one, or Unsorted."
+        host.showCompanionCard(nc.frame)
+        val spoken = if (lowConfidence) "Idea: ${note.summary}. Not sure which project. Pick one, or Unsorted."
         else "Idea for $destName: ${note.summary}. Confirm, Change or Undo."
-        root.announceForAccessibility(spoken)
-    }
-
-    private fun pauseCountdown(nc: NoteCard) {
-        nc.timeout?.let { main.removeCallbacks(it) }
-        nc.timeout = null
-        nc.bar?.animate()?.cancel()
-        nc.bar?.visibility = View.GONE
+        nc.frame.announceForAccessibility(spoken)
     }
 
     private fun openPicker(host: CompanionHost, nc: NoteCard, list: Ideas.ProjectList) {
-        if (card !== nc || !nc.deciding) return
+        if (card !== nc || !nc.deciding || nc.picker != null) return
         val c = host.context
-        pauseCountdown(nc)
-        if (nc.picker != null) return
         val col = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
         val choices = list.pickable.map { it.id to it.name } + (list.fallback to list.unsorted.name)
         choices.forEach { (pid, name) ->
-            col.addView(TextView(c).apply {
+            val item = TextView(c).apply {
                 text = name
                 contentDescription = "File to $name"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
@@ -316,8 +398,9 @@ object NoteTakerCompanion : CompanionModule {
                 setPadding(dp(c, 8), 0, dp(c, 8), 0)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { confirm(host, nc, pid) }
-            })
+            }
+            twoTap(host, nc, item, "$name · tap again") { confirm(host, nc, pid) }
+            col.addView(item)
         }
         val scroll = object : ScrollView(c) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -332,14 +415,13 @@ object NoteTakerCompanion : CompanionModule {
         }
         nc.picker = scroll
         nc.root.addView(scroll)
-        host.showCompanionCard(nc.root) // re-layout
-        col.getChildAt(0)?.post { col.getChildAt(0)?.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED) }
+        host.showCompanionCard(nc.frame) // re-layout
+        col.getChildAt(0)?.post { col.getChildAt(0)?.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED) }
     }
 
     private fun endDeciding(nc: NoteCard) {
         nc.deciding = false
-        pauseCountdown(nc)
-        nc.root.onFirstTouch = null
+        disarmNow(nc)
         nc.buttons?.visibility = View.GONE
         nc.chips?.visibility = View.GONE
         nc.picker?.visibility = View.GONE
@@ -351,7 +433,7 @@ object NoteTakerCompanion : CompanionModule {
         nc.status.visibility = View.VISIBLE
     }
 
-    /** Confirm (tap, chip, picker or timeout): mark it CONFIRMED, then push. */
+    /** Confirmed by the user (button, chip or picker): mark it CONFIRMED, then push. */
     private fun confirm(host: CompanionHost, nc: NoteCard, projectId: String) {
         if (card !== nc || !nc.deciding) return
         val c = host.context
@@ -365,7 +447,10 @@ object NoteTakerCompanion : CompanionModule {
             it.live = true
         }
         nc.line1.text = destination(name, note?.summary.orEmpty())
-        if (note == null) { closeCard(host, dismiss = true); return }
+        if (note == null) {
+            closeCard(host, dismiss = true)
+            return
+        }
         if (!Ideas.online(c)) {
             Notes.update(c, id) { it.live = false }
             Uploader.schedule(c)
@@ -381,14 +466,18 @@ object NoteTakerCompanion : CompanionModule {
                 host.haptic(confirm = true)
                 host.setBubbleState(BubbleState.DONE)
                 setStatus(nc, "Filed ✓", 0xFF81C995.toInt())
-                nc.root.announceForAccessibility("Filed to $name")
+                nc.frame.announceForAccessibility("Filed to $name")
                 fadeLater(host, nc, FILED_VISIBLE_MS)
             }.onFailure { e ->
                 val auth = (e as? Ideas.GitHubException)?.authProblem == true
                 host.setBubbleState(if (auth) BubbleState.ERROR else BubbleState.DONE)
-                setStatus(nc, (e.message ?: "Couldn't file it.") + "\nSaved on the phone; it'll be filed automatically.",
-                    if (auth) 0xFFFF8A80.toInt() else 0xFF9AA0A6.toInt())
-                nc.root.announceForAccessibility("Saved, not filed yet. " + (e.message ?: ""))
+                setStatus(
+                    nc, (e.message ?: "Couldn't file it.") + "\nSaved on the phone; it'll be filed automatically.",
+                    if (auth) 0xFFFF8A80.toInt() else 0xFF9AA0A6.toInt(),
+                )
+                nc.frame.announceForAccessibility("Saved, not filed yet. " + (e.message ?: ""))
+                addCloseButton(host, nc) // it's an error card now
+                host.showCompanionCard(nc.frame) // re-layout
                 fadeLater(host, nc, PROBLEM_VISIBLE_MS)
             }
         }
@@ -400,28 +489,28 @@ object NoteTakerCompanion : CompanionModule {
         endDeciding(nc)
         Notes.update(host.context, id) { it.status = Notes.Status.UNDONE; it.live = false }
         nc.line1.text = "Discarded"
-        nc.root.announceForAccessibility("Discarded")
+        nc.status.visibility = View.GONE
+        nc.frame.announceForAccessibility("Discarded")
         host.setBubbleState(BubbleState.IDLE)
         fadeLater(host, nc, DISCARDED_VISIBLE_MS)
     }
 
-    /** Simple card: one status line plus the words (offline save, etc.). */
+    /** Simple card: one status line plus the words (offline save, errors). Errors get a ✕. */
     private fun showMessageCard(host: CompanionHost, words: String, message: String, visibleMs: Long, problem: Boolean) {
         val c = host.context
         closeCard(host, dismiss = false)
-        val root = newCardRoot(c)
-        val nc = NoteCard(root, null)
+        val nc = newCard(host, null, withClose = problem)
         card = nc
         nc.line1 = text(c, 16f, if (problem) 0xFFFF8A80.toInt() else 0xFFFFFFFF.toInt(), bold = true).apply { text = message }
-        root.addView(nc.line1)
-        root.addView(text(c, 13f, 0xFFBDC1C6.toInt()).apply {
+        nc.root.addView(nc.line1)
+        nc.root.addView(text(c, 13f, 0xFFBDC1C6.toInt()).apply {
             text = quote(words)
             setPadding(0, dp(c, 4), 0, 0)
         })
         nc.status = text(c, 12f, 0xFF9AA0A6.toInt()).apply { visibility = View.GONE }
-        root.addView(nc.status)
-        host.showCompanionCard(root)
-        root.announceForAccessibility(message)
+        nc.root.addView(nc.status)
+        host.showCompanionCard(nc.frame)
+        nc.frame.announceForAccessibility(message)
         fadeLater(host, nc, visibleMs)
     }
 
@@ -429,7 +518,7 @@ object NoteTakerCompanion : CompanionModule {
         nc.fade?.let { main.removeCallbacks(it) }
         val f = Runnable {
             if (card !== nc) return@Runnable
-            nc.root.animate().alpha(0f).setDuration(400).withEndAction {
+            nc.frame.animate().alpha(0f).setDuration(400).withEndAction {
                 if (card === nc) closeCard(host, dismiss = true)
             }.start()
         }
@@ -441,29 +530,21 @@ object NoteTakerCompanion : CompanionModule {
         val nc = card ?: return
         card = null
         if (nc.noteId != null && handlingId == nc.noteId) handlingId = null
-        nc.timeout?.let { main.removeCallbacks(it) }
+        disarmNow(nc)
         nc.fade?.let { main.removeCallbacks(it) }
-        nc.root.animate().cancel()
+        nc.frame.animate().cancel()
         if (dismiss) host.dismissCompanionCard()
     }
 
     /**
-     * The bubble is about to listen again, open the fan or close. A card still waiting for a
-     * choice gets its timeout choice (low confidence → Unsorted) and is filed in the background.
+     * The bubble is closing or switching companion from Settings. A card still waiting for a
+     * choice is NOT filed: the idea stays waiting (CLASSIFIED) and its card comes back the next
+     * time the note taker is idle.
      */
     override fun onInterrupt(host: CompanionHost) {
         val nc = card ?: return
         if (nc.deciding && nc.noteId != null) {
-            val c = host.context
-            val id = nc.noteId
-            val project = nc.defaultProject
-            Notes.update(c, id) { it.project = project; it.status = Notes.Status.CONFIRMED; it.live = true }
-            if (Ideas.online(c)) {
-                Uploader.run(c, { runCatching { Uploader.pushNow(it, id) } }) { }
-            } else {
-                Notes.update(c, id) { it.live = false }
-                Uploader.schedule(c)
-            }
+            Notes.update(host.context, nc.noteId) { it.live = false }
         }
         closeCard(host, dismiss = true)
     }

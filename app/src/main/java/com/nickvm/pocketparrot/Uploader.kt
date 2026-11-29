@@ -76,13 +76,14 @@ object Uploader {
     }
 
     /**
-     * Background pass (uploader thread): classify abandoned/offline notes (no card: the result is
-     * accepted, and low confidence goes to unsorted), then push everything confirmed, one commit
-     * per project file.
+     * Background pass (uploader thread): classify abandoned/offline notes (they then wait for the
+     * user's choice on the bubble: nothing is filed without it), then push everything the user
+     * confirmed, one commit per project file.
      */
     fun processQueue(c: Context): Result {
         val list = Ideas.projects(c)
         var waitingForBubble = false
+        var classified = 0
 
         for (n in Notes.all(c)) {
             val abandoned = !bubbleHandling(n)
@@ -92,22 +93,15 @@ object Uploader {
                     if (!Ideas.online(c)) continue
                     val cls = classifyOrFallback(c, n.text, list)
                     Notes.update(c, n.id) {
-                        it.project = if (cls.second && cls.first.confidence < Ideas.LOW_CONFIDENCE) list.fallback else cls.first.project
+                        it.project = cls.first.project
                         it.summary = cls.first.summary
-                        it.confidence = cls.first.confidence
+                        it.confidence = if (cls.second) cls.first.confidence else 1.0
+                        it.second = cls.first.second
                         it.unclassified = !cls.second
-                        it.status = Notes.Status.CONFIRMED
+                        it.status = Notes.Status.CLASSIFIED // the bubble shows its card when idle
                         it.live = false
                     }
-                }
-                Notes.Status.CLASSIFIED -> {
-                    // A card that never got an answer (bubble closed or app killed): its timeout choice.
-                    if (!abandoned) { waitingForBubble = true; continue }
-                    Notes.update(c, n.id) {
-                        if (it.confidence < Ideas.LOW_CONFIDENCE) it.project = list.fallback
-                        it.status = Notes.Status.CONFIRMED
-                        it.live = false
-                    }
+                    classified++
                 }
                 Notes.Status.CONFIRMED -> if (n.live && !abandoned) waitingForBubble = true
                 else -> Unit
@@ -130,6 +124,7 @@ object Uploader {
                 error = Ideas.GitHubException("Couldn't file ideas (${e.javaClass.simpleName}).")
             }
         }
+        if (classified > 0) main.post { NoteTakerCompanion.onQueueChanged() }
         return Result(pushed, Notes.waiting(c), error, waitingForBubble)
     }
 

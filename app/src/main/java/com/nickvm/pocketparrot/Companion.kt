@@ -32,6 +32,15 @@ interface CompanionModule {
      * with a pending card resolves it here (e.g. the note taker applies its timeout choice).
      */
     fun onInterrupt(host: CompanionHost) {}
+    /**
+     * Return false to keep the bubble from listening or opening the fan (v0.7: the note taker
+     * while its card waits for Confirm/Change/Undo). No side effects: it's checked on every touch.
+     */
+    fun canStartListening(host: CompanionHost): Boolean = true
+    /** A tap tried to start listening while [canStartListening] is false: explain why. */
+    fun onBlocked(host: CompanionHost) {}
+    /** The bubble is idle with this companion showing (service start, card closed, switched to). */
+    fun onIdle(host: CompanionHost) {}
 
     companion object {
         const val LOOP_FRAME_MS = 130L
@@ -55,6 +64,8 @@ interface CompanionHost {
     /** Removes the companion card. If the bubble shows done/error, it goes back to idle. */
     fun dismissCompanionCard()
     fun haptic(confirm: Boolean)
+    /** True when [c] is the bubble and it's idle with no card showing. */
+    fun isIdleWith(c: CompanionModule): Boolean
 }
 
 /** Translator: speech in [inputLanguage] -> spoken Canadian French. */

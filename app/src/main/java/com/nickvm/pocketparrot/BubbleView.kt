@@ -64,6 +64,17 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
         addUpdateListener { micAlpha = it.animatedValue as Float; invalidate() }
     }
 
+    /** Listening, but nothing heard for a few seconds (v0.7): grey mic badge with "…", dimmed character. */
+    var notHearing = false
+        set(v) {
+            if (field == v) return
+            field = v
+            updateDescription()
+            invalidate()
+        }
+    private val micGrey = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF757575.toInt() }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
+
     init {
         updateDescription()
     }
@@ -74,6 +85,7 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
         if (isPoofing) return
         if (s == state && s != BubbleState.IDLE) return
         state = s
+        notHearing = false
         frameHandler.removeCallbacksAndMessages(null)
         if (s == BubbleState.LISTENING) {
             if (!micAnim.isStarted) micAnim.start()
@@ -102,7 +114,8 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
     }
 
     private fun updateDescription() {
-        contentDescription = "Pocket Parrot, " + companion.label + ": " + state.name.lowercase()
+        contentDescription = "Pocket Parrot, " + companion.label + ": " +
+            (if (notHearing && state == BubbleState.LISTENING) "listening, can't hear you" else state.name.lowercase())
     }
 
     /** Switches character instantly (frames for the current state). */
@@ -230,10 +243,20 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
             return
         }
         dst.set(0f, 0f, w, h)
+        val dim = state == BubbleState.LISTENING && notHearing
+        if (dim) bitmapPaint.alpha = 150
         canvas.drawBitmap(current, null, dst, bitmapPaint)
+        bitmapPaint.alpha = 255
 
-        // Mic badge (bottom-right) while listening
-        if (state == BubbleState.LISTENING) {
+        if (dim) {
+            // Grey badge with "…": listening, but not hearing anything.
+            val r = dp(12f)
+            val cx = w - r - dp(2f)
+            val cy = h - r - dp(2f)
+            canvas.drawCircle(cx, cy, r, micGrey)
+            for (i in -1..1) canvas.drawCircle(cx + i * r * 0.45f, cy, r * 0.13f, dotPaint)
+        } else if (state == BubbleState.LISTENING) {
+            // Mic badge (bottom-right) while listening
             val r = dp(12f)
             val cx = w - r - dp(2f)
             val cy = h - r - dp(2f)

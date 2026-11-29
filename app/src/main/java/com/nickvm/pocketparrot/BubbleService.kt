@@ -37,6 +37,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -86,7 +87,9 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     private var closeTarget: TextView? = null
     private var closeShown = false
 
-    private var card: LinearLayout? = null
+    private var card: FrameLayout? = null
+    private lateinit var cardColumn: LinearLayout
+    private lateinit var cardClose: TextView
     private lateinit var cardParams: WindowManager.LayoutParams
     private var cardShown = false
     private lateinit var cardEnglish: TextView
@@ -132,6 +135,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
                 active.onInterrupt(this)
                 active = c
                 bubble?.swapTo(c)
+                notifyIdleSoon()
             }
         }
     }
@@ -175,6 +179,28 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         companionCard = null
         runCatching { wm.removeView(v) }
         if (state == BubbleState.DONE || state == BubbleState.ERROR) setState(BubbleState.IDLE)
+        notifyIdleSoon()
+    }
+
+    override fun isIdleWith(c: CompanionModule): Boolean =
+        isAlive() && ::active.isInitialized && active.id == c.id && state == BubbleState.IDLE &&
+            companionCard == null && !cardShown && !fanOpen()
+
+    /** Lets the active companion know the bubble is idle (the note taker shows waiting ideas). */
+    private fun notifyIdleSoon() {
+        main.postDelayed({ if (::active.isInitialized && isIdleWith(active)) active.onIdle(this) }, 300)
+    }
+
+    /** Small ✕ with a full-size (48 dp) touch area, read by TalkBack as "Close". */
+    fun closeButton(onClose: () -> Unit) = TextView(this).apply {
+        text = "✕"
+        contentDescription = "Close"
+        setTextColor(0xFFE8EAED.toInt())
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        gravity = Gravity.CENTER
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClose() }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -212,6 +238,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         speaker = Speaker(this, this)
         Prefs.registerListener(this, prefsListener)
         running = true
+        notifyIdleSoon()
         // Not sticky: after the process dies the user reopens the app (we'd have no mic rights otherwise).
         return START_NOT_STICKY
     }
@@ -318,16 +345,22 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(4), 0, 0)
         }
-        card = LinearLayout(this).apply {
+        cardColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(10))
+            addView(cardEnglish)
+            addView(cardFrench)
+            addView(cardTimings)
+        }
+        // v0.7: ✕ to close an error card right away (single tap: closing can't do harm).
+        cardClose = closeButton { hideCard() }
+        card = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
                 setColor(0xEE202124.toInt())
             }
-            addView(cardEnglish)
-            addView(cardFrench)
-            addView(cardTimings)
+            addView(cardColumn)
+            addView(cardClose, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END))
             setOnClickListener { replay() }
         }
         cardFrench.setOnTouchListener(WordTouch(french = true))
@@ -463,7 +496,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
 
     private fun fanOpen() = fanMembers.isNotEmpty()
 
-    private fun canSwitchCompanion() = !closing && Crew.members.size > 1 &&
+    private fun canSwitchCompanion() = !closing && Crew.members.size > 1 && active.canStartListening(this) &&
         (state == BubbleState.IDLE || state == BubbleState.DONE || state == BubbleState.ERROR ||
             state == BubbleState.SPEAKING)
 
@@ -665,6 +698,10 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     private fun startListening() {
+        if (!active.canStartListening(this)) { // e.g. the note taker's card still needs a choice
+            active.onBlocked(this)
+            return
+        }
         active.onInterrupt(this)
         hideCard()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -693,6 +730,20 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     override fun onListeningReady() = Unit
+
+    /** v0.7: nothing heard for a few seconds → "can't hear you" look (and back when it hears you). */
+    override fun onHearing(hearing: Boolean) {
+        if (state == BubbleState.LISTENING) bubble?.notHearing = !hearing
+    }
+
+    /** 15 s of silence and nothing heard at all: stop quietly, no Claude call. */
+    override fun onNothingHeard() {
+        main.removeCallbacks(recognizerWatchdog)
+        awaitingRecognition = false
+        if (state == BubbleState.LISTENING) setState(BubbleState.IDLE)
+        bubble?.announceForAccessibility("Stopped listening: didn't hear anything")
+        notifyIdleSoon()
+    }
 
     override fun onFinalText(text: String, endedEarly: Boolean) {
         main.removeCallbacks(recognizerWatchdog)
@@ -792,6 +843,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         cardTimings.text = timings
         cardTimings.visibility = if (timings.isEmpty()) View.GONE else View.VISIBLE
         if (words != null) renderHighlights()
+        cardClose.visibility = if (error) View.VISIBLE else View.GONE
+        cardColumn.setPadding(dp(14), dp(10), if (error) dp(44) else dp(14), dp(10))
 
         positionCard()
         c.animate().cancel()
@@ -1000,5 +1053,6 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         runCatching { wm.removeView(c) }
         cardShown = false
         if (state == BubbleState.DONE || state == BubbleState.ERROR) setState(BubbleState.IDLE)
+        notifyIdleSoon()
     }
 }

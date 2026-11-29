@@ -108,8 +108,16 @@ object Notes {
         n
     }
 
-    /** Notes still to upload (anything not yet PUSHED or UNDONE). Shown in Settings. */
+    /** Notes the uploader still has work on: not classified yet, or confirmed and not pushed. */
     fun waiting(c: Context): Int = synchronized(lock) {
-        readAll(c).count { it.status != Status.PUSHED && it.status != Status.UNDONE }
+        readAll(c).count { it.status == Status.NEW || it.status == Status.CONFIRMED }
+    }
+
+    /** Classified notes waiting for the user's Confirm/Change/Undo (v0.7: nothing auto-files). */
+    fun needsChoice(c: Context): Int = synchronized(lock) { readAll(c).count { it.status == Status.CLASSIFIED } }
+
+    /** Oldest note waiting for a choice, or null. */
+    fun nextNeedingChoice(c: Context): Note? = synchronized(lock) {
+        readAll(c).filter { it.status == Status.CLASSIFIED }.minByOrNull { it.createdAt }
     }
 }
