@@ -2,91 +2,237 @@ package com.nickvm.pocketparrot
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.view.View
-import kotlin.math.min
+import kotlin.random.Random
 
-enum class BubbleState { IDLE, LISTENING, THINKING, SPEAKING, ERROR }
+enum class BubbleState { IDLE, LISTENING, THINKING, SPEAKING, DONE, ERROR }
 
-/** The round floating bubble. Colour + icon show the state; it pulses while listening. */
+/**
+ * The floating character. One Handler-driven frame scheduler swaps bitmaps per state
+ * (see HANDOFF_v0.2-bubble.md), plus code-drawn badges:
+ *  - language badge (EN / PT), always visible, bottom-left
+ *  - mic badge while listening, bottom-right, gentle alpha pulse
+ *  - a ring that fills while the user holds the bubble to switch language
+ */
 class BubbleView(context: Context) : View(context) {
 
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.WHITE
-        strokeWidth = 2.5f * resources.displayMetrics.density
-    }
-    private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textAlign = Paint.Align.CENTER
-        isFakeBoldText = true
-    }
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+
+    private val frames: Map<String, Bitmap> = mapOf(
+        "idle" to R.drawable.bubble_idle_01,
+        "blink" to R.drawable.bubble_blink_01,
+        "listen1" to R.drawable.bubble_listen_01,
+        "listen2" to R.drawable.bubble_listen_02,
+        "speak2" to R.drawable.bubble_speak_02,
+        "speak3" to R.drawable.bubble_speak_03,
+        "think" to R.drawable.bubble_think_01,
+        "done" to R.drawable.bubble_done_01,
+        "error" to R.drawable.bubble_error_01,
+    ).mapValues { BitmapFactory.decodeResource(resources, it.value) }
+
+    private var current: Bitmap = frames.getValue("idle")
+    private val frameHandler = Handler(Looper.getMainLooper())
+
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val dst = RectF()
 
     var state = BubbleState.IDLE
         private set
-    private var pulse = 0f
 
-    private val pulseAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 700
+    // ---- language badge
+    private var language = "EN"
+    private var badgeScale = 1f
+    private val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+        textSize = dp(11f)
+    }
+    private val badgeRect = RectF()
+
+    // ---- mic badge
+    private var micAlpha = 1f
+    private val micFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE53935.toInt() }
+    private val micStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.6f)
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val micAnim = ValueAnimator.ofFloat(1f, 0.6f).apply {
+        duration = 800
         repeatCount = ValueAnimator.INFINITE
         repeatMode = ValueAnimator.REVERSE
-        addUpdateListener {
-            pulse = it.animatedValue as Float
-            invalidate()
-        }
+        addUpdateListener { micAlpha = it.animatedValue as Float; invalidate() }
     }
 
+    // ---- hold-to-switch ring
+    private var holdProgress = 0f
+    private val holdTrack = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(4f)
+        color = 0x55000000
+    }
+    private val holdArc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(4f)
+        strokeCap = Paint.Cap.ROUND
+        color = 0xFFFFFFFF.toInt()
+    }
+    private val holdRect = RectF()
+    private var holdAnim: ValueAnimator? = null
+
+    // ------------------------------------------------------------ public API
+
     fun setState(s: BubbleState) {
+        if (s == state && s != BubbleState.IDLE) return
         state = s
+        frameHandler.removeCallbacksAndMessages(null)
         if (s == BubbleState.LISTENING) {
-            if (!pulseAnim.isStarted) pulseAnim.start()
+            if (!micAnim.isStarted) micAnim.start()
         } else {
-            pulseAnim.cancel()
-            pulse = 0f
+            micAnim.cancel()
+            micAlpha = 1f
         }
-        contentDescription = "Pocket Parrot: " + s.name.lowercase()
+        when (s) {
+            BubbleState.IDLE -> { show("idle"); scheduleBlink() }
+            BubbleState.LISTENING -> {
+                show("listen1")
+                frameHandler.postDelayed({ alternateListening(true) }, 6_000)
+            }
+            BubbleState.THINKING -> show("think")
+            BubbleState.SPEAKING -> chatter(0)
+            BubbleState.DONE -> show("done")
+            BubbleState.ERROR -> show("error")
+        }
+        contentDescription = "Pocket Parrot: " + s.name.lowercase() + ", input " + language
+    }
+
+    fun setLanguage(code: String, flash: Boolean) {
+        language = code
+        if (flash) {
+            ValueAnimator.ofFloat(1f, 1.6f, 1f).apply {
+                duration = 450
+                addUpdateListener { badgeScale = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
         invalidate()
     }
 
+    /** Starts the fill ring; it only becomes visible after a short delay so normal taps don't flicker. */
+    fun startHold(totalMs: Long) {
+        cancelHold()
+        val delay = 300L
+        holdAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            startDelay = delay
+            duration = totalMs - delay
+            addUpdateListener { holdProgress = it.animatedValue as Float; invalidate() }
+            start()
+        }
+    }
+
+    fun cancelHold() {
+        holdAnim?.cancel()
+        holdAnim = null
+        holdProgress = 0f
+        invalidate()
+    }
+
+    // ------------------------------------------------------------ frame scheduler
+
+    private fun show(name: String) {
+        current = frames.getValue(name)
+        invalidate()
+    }
+
+    private fun scheduleBlink() {
+        frameHandler.postDelayed({
+            show("blink")
+            frameHandler.postDelayed({
+                show("idle")
+                scheduleBlink()
+            }, 120)
+        }, Random.nextLong(3_000, 6_001))
+    }
+
+    private fun alternateListening(second: Boolean) {
+        show(if (second) "listen2" else "listen1")
+        frameHandler.postDelayed({ alternateListening(!second) }, 1_000)
+    }
+
+    private val chatterLoop = listOf("listen2", "speak2", "speak3", "speak2")
+
+    private fun chatter(i: Int) {
+        show(chatterLoop[i % chatterLoop.size])
+        frameHandler.postDelayed({ chatter(i + 1) }, 130L + Random.nextLong(-30, 31))
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        setState(state) // restart timers for the current state
+    }
+
     override fun onDetachedFromWindow() {
-        pulseAnim.cancel()
+        frameHandler.removeCallbacksAndMessages(null)
+        micAnim.cancel()
+        cancelHold()
         super.onDetachedFromWindow()
     }
 
+    // ------------------------------------------------------------ drawing
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height / 2f
-        val r = min(width, height) / 2f
-        val color = when (state) {
-            BubbleState.IDLE -> 0xFF0F9D58.toInt()
-            BubbleState.LISTENING -> 0xFFE53935.toInt()
-            BubbleState.THINKING -> 0xFFF9A825.toInt()
-            BubbleState.SPEAKING -> 0xFF1E88E5.toInt()
-            BubbleState.ERROR -> 0xFF616161.toInt()
-        }
-        val core = if (state == BubbleState.LISTENING) r * (0.74f + 0.08f * pulse) else r * 0.80f
-        if (state == BubbleState.LISTENING) {
-            halo.color = color
-            halo.alpha = (70 + 60 * pulse).toInt()
-            canvas.drawCircle(cx, cy, r * (0.86f + 0.14f * pulse), halo)
-        }
-        fill.color = color
-        canvas.drawCircle(cx, cy, core, fill)
-        canvas.drawCircle(cx, cy, core, border)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        dst.set(0f, 0f, w, h)
+        canvas.drawBitmap(current, null, dst, bitmapPaint)
 
-        val text = when (state) {
-            BubbleState.IDLE -> "FR"
-            BubbleState.LISTENING -> "●"
-            BubbleState.THINKING -> "…"
-            BubbleState.SPEAKING -> "♪"
-            BubbleState.ERROR -> "!"
+        // Language badge (bottom-left)
+        val bw = dp(28f)
+        val bh = dp(18f)
+        canvas.save()
+        canvas.scale(badgeScale, badgeScale, dp(2f) + bw / 2, h - dp(2f) - bh / 2)
+        badgeRect.set(dp(2f), h - dp(2f) - bh, dp(2f) + bw, h - dp(2f))
+        badgeFill.color = if (language == "PT") 0xF02E7D32.toInt() else 0xF01565C0.toInt()
+        canvas.drawRoundRect(badgeRect, bh / 2, bh / 2, badgeFill)
+        canvas.drawText(
+            language, badgeRect.centerX(),
+            badgeRect.centerY() - (badgeText.descent() + badgeText.ascent()) / 2, badgeText
+        )
+        canvas.restore()
+
+        // Mic badge (bottom-right) while listening
+        if (state == BubbleState.LISTENING) {
+            val r = dp(12f)
+            val cx = w - r - dp(2f)
+            val cy = h - r - dp(2f)
+            micFill.alpha = (255 * micAlpha).toInt()
+            micStroke.alpha = (255 * micAlpha).toInt()
+            canvas.drawCircle(cx, cy, r, micFill)
+            // mic glyph: capsule, cradle arc, stem
+            val capW = r * 0.36f
+            canvas.drawRoundRect(cx - capW, cy - r * 0.6f, cx + capW, cy + r * 0.1f, capW, capW, micStroke)
+            canvas.drawArc(cx - r * 0.55f, cy - r * 0.45f, cx + r * 0.55f, cy + r * 0.35f, 20f, 140f, false, micStroke)
+            canvas.drawLine(cx, cy + r * 0.35f, cx, cy + r * 0.6f, micStroke)
         }
-        label.textSize = core * 0.75f
-        canvas.drawText(text, cx, cy - (label.descent() + label.ascent()) / 2f, label)
+
+        // Hold-to-switch ring
+        if (holdProgress > 0f) {
+            val inset = dp(4f)
+            holdRect.set(inset, inset, w - inset, h - inset)
+            canvas.drawOval(holdRect, holdTrack)
+            canvas.drawArc(holdRect, -90f, 360f * holdProgress, false, holdArc)
+        }
     }
 }

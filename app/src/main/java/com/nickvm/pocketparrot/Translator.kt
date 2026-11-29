@@ -16,8 +16,8 @@ object Translator {
     const val MODEL = "claude-haiku-5-5"
     private const val TIMEOUT_MS = 10_000
 
-    private const val SYSTEM_PROMPT =
-        "You translate spoken English from a learner into natural, standard Canadian French " +
+    private fun systemPrompt(source: String) =
+        "You translate spoken $source from a learner into natural, standard Canadian French " +
             "(Québec-neutral, suitable for the TEF/TCF Canada exam: correct grammar, everyday register, " +
             "no heavy slang or joual). The input is raw speech-to-text: ignore filler words, false starts " +
             "and repetitions, and fix obvious recognition errors. Reply with the French translation only " +
@@ -28,31 +28,32 @@ object Translator {
     private val main = Handler(Looper.getMainLooper())
 
     /** Runs on a background thread; [done] is called on the main thread. */
-    fun translateAsync(context: Context, english: String, done: (Result<String>) -> Unit) {
+    fun translateAsync(context: Context, text: String, language: String, done: (Result<String>) -> Unit) {
         val key = Prefs.apiKey(context)
+        val source = if (language == "pt") "Brazilian Portuguese" else "English"
         Thread {
-            val result = runCatching { translate(key, english) }
+            val result = runCatching { translate(key, text, source) }
             main.post { done(result) }
         }.start()
     }
 
-    private fun translate(apiKey: String, english: String): String {
+    private fun translate(apiKey: String, english: String, source: String): String {
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
         return try {
-            request(apiKey, english, withTemperature = true)
+            request(apiKey, english, source, withTemperature = true)
         } catch (e: TemperatureRejected) {
             // Some models don't accept a temperature setting; retry once without it.
-            request(apiKey, english, withTemperature = false)
+            request(apiKey, english, source, withTemperature = false)
         }
     }
 
     private class TemperatureRejected : Exception()
 
-    private fun request(apiKey: String, english: String, withTemperature: Boolean): String {
+    private fun request(apiKey: String, english: String, source: String, withTemperature: Boolean): String {
         val json = JSONObject()
             .put("model", MODEL)
             .put("max_tokens", 300)
-            .put("system", SYSTEM_PROMPT)
+            .put("system", systemPrompt(source))
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", english)))
         if (withTemperature) json.put("temperature", 0.2)
         val body = json.toString()

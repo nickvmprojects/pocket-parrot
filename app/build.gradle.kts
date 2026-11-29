@@ -17,7 +17,7 @@ android {
         minSdk = 31
         targetSdk = ppSdk
         versionCode = runNumber
-        versionName = "0.1.$runNumber"
+        versionName = "0.2.$runNumber"
     }
 
     signingConfigs {

@@ -20,8 +20,23 @@ object Prefs {
     fun saveBubble(c: Context, right: Boolean, y: Int) =
         sp(c).edit().putBoolean("bubble_right", right).putInt("bubble_y", y).apply()
 
-    fun speechEngine(c: Context): String = sp(c).getString("speech_engine", "").orEmpty()
-    fun setSpeechEngine(c: Context, v: String) = sp(c).edit().putString("speech_engine", v).apply()
+    fun speechEngine(c: Context, lang: String): String = sp(c).getString("speech_engine_$lang", "").orEmpty()
+    fun setSpeechEngine(c: Context, lang: String, v: String) =
+        sp(c).edit().putString("speech_engine_$lang", v).apply()
+
+    /** Spoken input language: "en" (English) or "pt" (Brazilian Portuguese). */
+    fun inputLanguage(c: Context): String = if (sp(c).getString("input_lang", "en") == "pt") "pt" else "en"
+    fun setInputLanguage(c: Context, v: String) = sp(c).edit().putString("input_lang", v).apply()
+    fun toggleInputLanguage(c: Context): String {
+        val next = if (inputLanguage(c) == "pt") "en" else "pt"
+        setInputLanguage(c, next)
+        return next
+    }
+
+    fun registerListener(c: Context, l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp(c).registerOnSharedPreferenceChangeListener(l)
+    fun unregisterListener(c: Context, l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp(c).unregisterOnSharedPreferenceChangeListener(l)
 
     fun asked(c: Context, permission: String) = sp(c).getBoolean("asked_$permission", false)
     fun setAsked(c: Context, permission: String) = sp(c).edit().putBoolean("asked_$permission", true).apply()

@@ -21,7 +21,7 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     interface Callback {
         fun onListeningReady()
-        /** Final English text. [endedEarly] = the recognizer stopped on its own before the second tap. */
+        /** Final recognized text. [endedEarly] = the recognizer stopped on its own before the second tap. */
         fun onFinalText(text: String, endedEarly: Boolean)
         fun onSpeechError(code: Int, message: String)
     }
@@ -30,14 +30,19 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
     private var recognizer: SpeechRecognizer? = null
     private data class Engine(val onDevice: Boolean, val language: String, val preferOffline: Boolean, val label: String)
 
-    private val engines: List<Engine> = listOfNotNull(
-        if (SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-            Engine(onDevice = true, language = "en-CA", preferOffline = true, label = "on-device en-CA")
-        } else null,
-        Engine(onDevice = false, language = "en-CA", preferOffline = false, label = "Google en-CA"),
-        Engine(onDevice = false, language = "en-US", preferOffline = false, label = "Google en-US"),
-    )
-    private var engineIndex = engines.indexOfFirst { it.label == Prefs.speechEngine(context) }.coerceAtLeast(0)
+    private val onDeviceAvailable = SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+
+    /** Engines to try, in order, for an input language ("en" or "pt"). */
+    private fun enginesFor(lang: String): List<Engine> {
+        val tags = if (lang == "pt") listOf("pt-BR") else listOf("en-CA", "en-US")
+        return listOfNotNull(
+            if (onDeviceAvailable) Engine(true, tags[0], true, "on-device ${tags[0]}") else null,
+        ) + tags.map { Engine(false, it, false, "Google $it") }
+    }
+
+    private var lang = "en"
+    private var engines: List<Engine> = enginesFor(lang)
+    private var engineIndex = 0
     private val engine get() = engines[engineIndex]
     private var active = false
     private var stopRequested = false
@@ -45,7 +50,15 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     val engineName: String get() = engine.label
 
-    fun start() {
+    /** Start listening in [language] ("en" or "pt"). */
+    fun start(language: String) {
+        lang = language
+        engines = enginesFor(language)
+        engineIndex = engines.indexOfFirst { it.label == Prefs.speechEngine(context, language) }.coerceAtLeast(0)
+        start()
+    }
+
+    private fun start() {
         lastPartial = ""
         stopRequested = false
         destroyRecognizer()
@@ -132,7 +145,7 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
             // This engine lacks the language: switch to the next engine and remember it.
             if (error in LANGUAGE_ERRORS && lastPartial.isEmpty() && engineIndex < engines.size - 1) {
                 engineIndex++
-                Prefs.setSpeechEngine(context, engine.label)
+                Prefs.setSpeechEngine(context, lang, engine.label)
                 active = false
                 if (!stopRequested) {
                     main.post { start() } // keep listening on the next engine

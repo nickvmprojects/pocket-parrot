@@ -33,6 +33,7 @@ class MainActivity : Activity(), Speaker.Listener {
     private lateinit var keyField: EditText
     private lateinit var testResult: TextView
     private lateinit var startButton: Button
+    private lateinit var languageButton: Button
     private lateinit var speaker: Speaker
     private val permissionRows = mutableListOf<PermissionRow>()
 
@@ -109,6 +110,7 @@ class MainActivity : Activity(), Speaker.Listener {
             text(
                 "Tap the bubble and speak English. Tap again to hear it in French. " +
                     "Tap while it speaks to stop. Tap the card to replay. " +
+                    "Hold the bubble 2 seconds to switch between English and Portuguese. " +
                     "To close: drag the bubble onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
             )
@@ -116,6 +118,12 @@ class MainActivity : Activity(), Speaker.Listener {
 
         // Settings
         col.addView(header("Settings"))
+        languageButton = button("") {
+            Prefs.toggleInputLanguage(this)
+            refresh()
+        }
+        col.addView(languageButton)
+        col.addView(text("You can also hold the bubble for 2 seconds to switch.", 12f))
         col.addView(toggle("Text only (no audio)", Prefs.textOnly(this)) { Prefs.setTextOnly(this, it) })
         col.addView(toggle("Show timings", Prefs.showTimings(this)) { Prefs.setShowTimings(this, it) })
     }
@@ -144,6 +152,8 @@ class MainActivity : Activity(), Speaker.Listener {
             row.button.isEnabled = !ok
         }
         startButton.text = if (BubbleService.running) "Stop bubble" else "Start bubble"
+        languageButton.text = "I speak: " +
+            (if (Prefs.inputLanguage(this) == "pt") "Português (Brasil)" else "English") + "  ·  tap to switch"
     }
 
     // ---------------------------------------------------------------- actions
@@ -166,7 +176,7 @@ class MainActivity : Activity(), Speaker.Listener {
         Prefs.setApiKey(this, keyField.text.toString())
         testResult.text = "Translating…"
         val t0 = SystemClock.elapsedRealtime()
-        Translator.translateAsync(this, "Hello, how are you?") { result ->
+        Translator.translateAsync(this, "Hello, how are you?", "en") { result ->
             if (isDestroyed) return@translateAsync
             val ms = SystemClock.elapsedRealtime() - t0
             result.onSuccess { french ->

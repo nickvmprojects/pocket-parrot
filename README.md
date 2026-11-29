@@ -5,10 +5,10 @@ A floating bubble for Android that turns what you say in English into spoken **C
 **Download the latest APK:** https://github.com/nickvmprojects/pocket-parrot/releases/latest
 
 ## Use it
-1. Install `pocket-parrot-v0.1.apk` from the latest release (allow your browser to install unknown apps the first time).
+1. Install `pocket-parrot-v0.2.apk` from the latest release (allow your browser to install unknown apps the first time).
 2. Open the app, paste your Claude API key, tap **Test**.
 3. Grant the four permissions, then tap **Start bubble**.
-4. Tap the bubble, speak English, tap again. It says it back in French and shows a card.
+4. Tap the bubble, speak English (or Portuguese — hold the bubble 2 s to switch), tap again. It says it back in French and shows a card.
 5. Close: drag the bubble onto the ✕, or tap **Stop** in the notification. After a reboot, open the app and tap Start again.
 
 ## How it's built

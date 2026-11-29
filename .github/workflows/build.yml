@@ -41,16 +41,16 @@ jobs:
             ./gradlew --no-daemon --stacktrace clean assembleRelease -PppSdk=36
             echo "PP_SDK=36" >> "$GITHUB_ENV"
           fi
-          cp app/build/outputs/apk/release/app-release.apk pocket-parrot-v0.1.apk
+          cp app/build/outputs/apk/release/app-release.apk pocket-parrot-v0.2.apk
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v0.1.${{ github.run_number }}"
-          gh release create "$TAG" pocket-parrot-v0.1.apk \
+          TAG="v0.2.${{ github.run_number }}"
+          gh release create "$TAG" pocket-parrot-v0.2.apk \
             --title "Pocket Parrot $TAG" \
-            --notes "Build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Compiled for Android SDK $PP_SDK. Download pocket-parrot-v0.1.apk below and install it over the previous version."
+            --notes "Build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Compiled for Android SDK $PP_SDK. Download pocket-parrot-v0.2.apk below and install it over the previous version."
 
       - name: Keep only the 3 newest releases
         env:

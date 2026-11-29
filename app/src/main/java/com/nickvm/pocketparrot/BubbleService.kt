@@ -21,7 +21,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
+import android.content.SharedPreferences
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -54,6 +56,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         private const val NOTIFICATION_ID = 1
         private const val CARD_VISIBLE_MS = 8_000L
         private const val RECOGNIZER_WATCHDOG_MS = 6_000L
+        private const val HOLD_TO_SWITCH_MS = 2_000L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -87,6 +90,12 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     private var recognitionMs = 0L
     private var translationMs = 0L
 
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "input_lang") bubble?.setLanguage(langCode(), flash = true)
+    }
+
+    private fun langCode() = if (Prefs.inputLanguage(this) == "pt") "PT" else "EN"
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -119,6 +128,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         }
         speech = SpeechInput(this, this)
         speaker = Speaker(this, this)
+        Prefs.registerListener(this, prefsListener)
         running = true
         // Not sticky: after the process dies the user reopens the app (we'd have no mic rights otherwise).
         return START_NOT_STICKY
@@ -126,6 +136,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
 
     override fun onDestroy() {
         running = false
+        Prefs.unregisterListener(this, prefsListener)
         main.removeCallbacksAndMessages(null)
         speech?.cancel()
         speaker?.shutdown()
@@ -181,7 +192,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     ).apply { gravity = Gravity.TOP or Gravity.START }
 
     private fun createOverlays() {
-        bubbleSize = dp(60)
+        bubbleSize = dp(84)
         val s = screen()
         bubbleParams = overlayParams(bubbleSize, bubbleSize).apply {
             x = if (Prefs.bubbleRight(this@BubbleService)) s.width() - bubbleSize else 0
@@ -189,6 +200,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
             y = if (saved >= 0) saved.coerceAtMost(s.height() - bubbleSize - dp(48)) else s.height() / 3
         }
         val b = BubbleView(this)
+        b.setLanguage(langCode(), flash = false)
         b.setOnTouchListener(BubbleTouch())
         wm.addView(b, bubbleParams)
         bubble = b
@@ -242,6 +254,19 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         private var startX = 0
         private var startY = 0
         private var dragging = false
+        private var holdFired = false
+
+        private val holdRunnable = Runnable {
+            holdFired = true
+            bubble?.cancelHold()
+            bubble?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            switchLanguage()
+        }
+
+        private fun cancelHold() {
+            main.removeCallbacks(holdRunnable)
+            bubble?.cancelHold()
+        }
 
         override fun onTouch(v: View, ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
@@ -249,12 +274,19 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                     downX = ev.rawX; downY = ev.rawY
                     startX = bubbleParams.x; startY = bubbleParams.y
                     dragging = false
+                    holdFired = false
+                    // Holding 2 s switches the input language, but only when not busy.
+                    if (state == BubbleState.IDLE || state == BubbleState.DONE || state == BubbleState.ERROR) {
+                        main.postDelayed(holdRunnable, HOLD_TO_SWITCH_MS)
+                        bubble?.startHold(HOLD_TO_SWITCH_MS)
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downX
                     val dy = ev.rawY - downY
-                    if (!dragging && hypot(dx, dy) > slop) {
+                    if (!dragging && !holdFired && hypot(dx, dy) > slop) {
                         dragging = true
+                        cancelHold()
                         hideCard()
                         showCloseTarget()
                     }
@@ -268,7 +300,10 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                     }
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (dragging) {
+                    cancelHold()
+                    if (holdFired) {
+                        // language already switched; this release isn't a tap
+                    } else if (dragging) {
                         val close = isOverCloseTarget(ev)
                         hideCloseTarget()
                         if (close) stopSelf() else snapToEdge()
@@ -278,6 +313,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    cancelHold()
                     if (dragging) {
                         hideCloseTarget()
                         snapToEdge()
@@ -341,9 +377,16 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         bubble?.setState(s)
     }
 
+    private fun switchLanguage() {
+        val next = Prefs.toggleInputLanguage(this) // prefsListener updates the badge
+        lastFrench = null // the info card isn't a translation, so tapping it shouldn't replay
+        val label = if (next == "pt") "Input: Português (Brasil)" else "Input: English"
+        showCard("", label, "", error = false)
+    }
+
     private fun onBubbleTap() {
         when (state) {
-            BubbleState.IDLE, BubbleState.ERROR -> startListening()
+            BubbleState.IDLE, BubbleState.DONE, BubbleState.ERROR -> startListening()
             BubbleState.LISTENING -> {
                 // Second tap: stop and translate.
                 tStopTap = SystemClock.elapsedRealtime()
@@ -373,7 +416,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         awaitingRecognition = false
         tStopTap = 0L
         setState(BubbleState.LISTENING)
-        speech?.start()
+        speech?.start(Prefs.inputLanguage(this))
     }
 
     private val recognizerWatchdog = Runnable {
@@ -397,7 +440,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         setState(BubbleState.THINKING)
 
         val tTranslate = SystemClock.elapsedRealtime()
-        Translator.translateAsync(this, text) { result ->
+        Translator.translateAsync(this, text, Prefs.inputLanguage(this)) { result ->
             if (!running) return@translateAsync
             translationMs = SystemClock.elapsedRealtime() - tTranslate
             result.onSuccess { french ->
@@ -405,11 +448,11 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                 val note = if (endedEarly) " (stopped on silence)" else ""
                 showCard(text + note, french, timingLine(null), error = false)
                 if (Prefs.textOnly(this)) {
-                    setState(BubbleState.IDLE)
+                    setState(BubbleState.DONE)
                 } else {
-                    setState(BubbleState.SPEAKING)
+                    // Stay on the thinking face until audio actually starts (onSpeechStart).
                     speaker?.speak(french)?.let { err ->
-                        setState(BubbleState.IDLE)
+                        setState(BubbleState.DONE)
                         showCard(text, "$french\n⚠ $err", timingLine(null), error = false)
                     }
                 }
@@ -426,17 +469,20 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     }
 
     override fun onSpeechStart() {
+        setState(BubbleState.SPEAKING)
         if (tStopTap > 0 && Prefs.showTimings(this) && cardShown) {
             cardTimings.text = timingLine(SystemClock.elapsedRealtime() - tStopTap)
         }
     }
 
     override fun onSpeechDone() {
-        if (state == BubbleState.SPEAKING) setState(BubbleState.IDLE)
+        if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) {
+            setState(if (cardShown) BubbleState.DONE else BubbleState.IDLE)
+        }
     }
 
     override fun onSpeechFailed(message: String) {
-        if (state == BubbleState.SPEAKING) setState(BubbleState.IDLE)
+        if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) setState(BubbleState.DONE)
         val french = lastFrench ?: return
         showCard(lastEnglish, "$french\n⚠ $message", timingLine(null), error = false)
     }
@@ -456,15 +502,13 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return
         speaker?.stop()
         tStopTap = 0L
-        setState(BubbleState.SPEAKING)
-        speaker?.speak(french)?.let { setState(BubbleState.IDLE) }
+        speaker?.speak(french) // onSpeechStart switches the face to speaking
         scheduleCardFade()
     }
 
     private fun showError(message: String, english: String = "") {
         setState(BubbleState.ERROR)
-        showCard(english, message, "", error = true)
-        main.postDelayed({ if (state == BubbleState.ERROR) setState(BubbleState.IDLE) }, 3_000)
+        showCard(english, message, "", error = true) // angry face stays until the card fades
     }
 
     // ---------------------------------------------------------------- card
@@ -533,5 +577,6 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         if (!cardShown) return
         runCatching { wm.removeView(c) }
         cardShown = false
+        if (state == BubbleState.DONE || state == BubbleState.ERROR) setState(BubbleState.IDLE)
     }
 }
