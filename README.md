@@ -1,6 +1,6 @@
 # Pocket Parrot 🦜
 
-A floating bubble for Android that turns what you say in English into spoken **Canadian French**, to practise for TEF/TCF Canada.
+A floating bubble for Android that turns what you say in English or Brazilian Portuguese into spoken **Canadian French**, to practise for TEF/TCF Canada.
 
 **Download the latest APK:** https://github.com/nickvmprojects/pocket-parrot/releases/latest
 
@@ -8,12 +8,15 @@ A floating bubble for Android that turns what you say in English into spoken **C
 1. Install the `pocket-parrot-v….apk` from the latest release (allow your browser to install unknown apps the first time).
 2. Open the app, paste your Claude API key, tap **Test**.
 3. Grant the four permissions, then tap **Start bubble**.
-4. Tap the bubble, speak English (or Portuguese — hold the bubble 2 s to switch), tap again. It says it back in French and shows a card.
-5. Close: drag the bubble onto the ✕, or tap **Stop** in the notification. After a reboot, open the app and tap Start again.
+4. Tap the bubble, speak, tap again. It says it back in French and shows a card.
+5. Switch companion: hold the bubble, the crew fans out; slide onto one and let go. It takes over and starts listening. The blond kid translates English, the dark-haired kid translates Portuguese. (TalkBack: "Switch companion" action.)
+6. Close: tap the bubble 7 times fast, drag it onto the ✕, or tap **Stop** in the notification. After a reboot, open the app and tap Start again.
+7. Settings shows this month's Claude spend against a $1.00 budget (all companions combined). At 100% Claude features pause until the 1st. Also set a spend limit in the Anthropic Console.
 
 ## How it's built
 - Kotlin, no third-party libraries. Overlay owned by a foreground service (`microphone|mediaPlayback`) started from the visible app, so it keeps mic rights in the background.
 - Speech → text: Android `SpeechRecognizer` (on-device first, en-CA). Translation: Claude API (`claude-haiku-5-5`). Text → speech: Android TTS, `fr-CA`, with ducking audio focus.
+- Code layout: `BubbleService` is the shared host (overlay, crew fan, mic, TTS, Claude client, spend meter); each character is a `Companion` (`Companion.kt`, listed in `Crew`). Frames: `res/drawable-nodpi/bubble_<companion>_<frame>.png`.
 - Every push to `main` builds a signed APK with GitHub Actions and publishes a Release (the 3 newest are kept).
 
 ## About the signing key

@@ -21,7 +21,12 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
+import android.content.Context
 import android.content.SharedPreferences
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.ImageView
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
@@ -35,7 +40,9 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -48,7 +55,7 @@ import kotlin.math.roundToInt
  *
  * All overlay windows use FLAG_NOT_FOCUSABLE so they never steal focus or the keyboard.
  */
-class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
+class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, CompanionHost {
 
     companion object {
         @Volatile
@@ -63,7 +70,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         private const val SELECTED_BG = 0xE6F9A825.toInt()
         private const val RELATED_BG = 0x99F9A825.toInt()
         private const val RECOGNIZER_WATCHDOG_MS = 6_000L
-        private const val HOLD_TO_SWITCH_MS = 2_000L
+        private const val FAN_HOLD_MS = 400L           // hold the bubble this long to fan out the crew
+        private const val FAN_A11Y_TIMEOUT_MS = 10_000L // fan opened from TalkBack closes on its own
         private const val FAST_CLOSE_TAPS = 7          // "more than 6 taps…
         private const val FAST_CLOSE_WINDOW_MS = 2_500L // …within 2.5 s" closes the bubble
     }
@@ -113,11 +121,25 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
     private var recognitionMs = 0L
     private var translationMs = 0L
 
+    /** The companion currently shown as the bubble. */
+    private lateinit var active: Companion
+
+    // Changed from the settings screen while the bubble runs.
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "input_lang") bubble?.setLanguage(langCode(), flash = true)
+        if (key == "active_companion") {
+            val c = Crew.active(this)
+            if (c.id != active.id && state != BubbleState.LISTENING && state != BubbleState.THINKING) {
+                active = c
+                bubble?.swapTo(c)
+            }
+        }
     }
 
-    private fun langCode() = if (Prefs.inputLanguage(this) == "pt") "PT" else "EN"
+    // ---------------------------------------------------------------- CompanionHost
+
+    override val context: Context get() = this
+    override fun isAlive() = running && !closing
+    override fun setBubbleState(s: BubbleState) = setState(s)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -142,6 +164,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         }
 
         wm = getSystemService(WindowManager::class.java)
+        active = Crew.active(this)
         try {
             createOverlays()
         } catch (e: Exception) {
@@ -161,6 +184,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         running = false
         Prefs.unregisterListener(this, prefsListener)
         main.removeCallbacksAndMessages(null)
+        closeFan()
         speech?.cancel()
         speaker?.shutdown()
         removeCard()
@@ -190,7 +214,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Pocket Parrot is on")
-            .setContentText("Tap the bubble, speak English, tap again.")
+            .setContentText("Tap the bubble, speak, tap again. Hold it to switch companion.")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(
@@ -222,9 +246,9 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
             val saved = Prefs.bubbleY(this@BubbleService)
             y = if (saved >= 0) saved.coerceAtMost(s.height() - bubbleSize - dp(48)) else s.height() / 3
         }
-        val b = BubbleView(this)
-        b.setLanguage(langCode(), flash = false)
+        val b = BubbleView(this, active)
         b.setOnTouchListener(BubbleTouch())
+        b.accessibilityDelegate = BubbleAccessibility()
         wm.addView(b, bubbleParams)
         bubble = b
 
@@ -274,6 +298,11 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         }
     }
 
+    /**
+     * Tap: start/stop listening. Drag: move (a drag that starts before the hold fires is a move).
+     * Hold ~400 ms: the crew fans out; slide onto one and release to switch, release elsewhere
+     * to cancel. 7 fast taps: poof and close.
+     */
     private inner class BubbleTouch : View.OnTouchListener {
         private val slop = ViewConfiguration.get(this@BubbleService).scaledTouchSlop
         private var downX = 0f
@@ -282,39 +311,41 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         private var startY = 0
         private var dragging = false
         private var holdFired = false
+        private var swallow = false // this gesture only closed an open fan
 
         private val holdRunnable = Runnable {
             holdFired = true
-            bubble?.cancelHold()
-            bubble?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            switchLanguage()
-        }
-
-        private fun cancelHold() {
-            main.removeCallbacks(holdRunnable)
-            bubble?.cancelHold()
+            bubble?.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            openFan(fromAccessibility = false)
         }
 
         override fun onTouch(v: View, ev: MotionEvent): Boolean {
             if (bubble?.isPoofing == true) return true
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    swallow = false
+                    if (fanOpen()) { // fan left open from TalkBack: a touch on the bubble closes it
+                        closeFan()
+                        swallow = true
+                        return true
+                    }
                     downX = ev.rawX; downY = ev.rawY
                     startX = bubbleParams.x; startY = bubbleParams.y
                     dragging = false
                     holdFired = false
-                    // Holding 2 s switches the input language, but only when not busy.
-                    if (state == BubbleState.IDLE || state == BubbleState.DONE || state == BubbleState.ERROR) {
-                        main.postDelayed(holdRunnable, HOLD_TO_SWITCH_MS)
-                        bubble?.startHold(HOLD_TO_SWITCH_MS)
-                    }
+                    if (canSwitchCompanion()) main.postDelayed(holdRunnable, FAN_HOLD_MS)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (swallow) return true
+                    if (holdFired) {
+                        hoverFan(ev)
+                        return true
+                    }
                     val dx = ev.rawX - downX
                     val dy = ev.rawY - downY
-                    if (!dragging && !holdFired && hypot(dx, dy) > slop) {
+                    if (!dragging && hypot(dx, dy) > slop) {
                         dragging = true
-                        cancelHold()
+                        main.removeCallbacks(holdRunnable)
                         hideCard()
                         showCloseTarget()
                     }
@@ -328,9 +359,12 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                     }
                 }
                 MotionEvent.ACTION_UP -> {
-                    cancelHold()
+                    main.removeCallbacks(holdRunnable)
+                    if (swallow) return true
                     if (holdFired) {
-                        // language already switched; this release isn't a tap
+                        val pick = fanMemberAt(ev)
+                        closeFan()
+                        if (pick != null) selectCompanion(pick) // released on nothing / the bubble: cancel
                     } else if (dragging) {
                         val close = isOverCloseTarget(ev)
                         hideCloseTarget()
@@ -341,7 +375,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    cancelHold()
+                    main.removeCallbacks(holdRunnable)
+                    if (holdFired) closeFan()
                     if (dragging) {
                         hideCloseTarget()
                         snapToEdge()
@@ -350,6 +385,152 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
             }
             return true
         }
+    }
+
+    /** TalkBack: double-tap acts like a tap; a custom action opens the crew fan. */
+    private inner class BubbleAccessibility : View.AccessibilityDelegate() {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(host, info)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+            if (Crew.members.size > 1) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.pp_action_crew, "Switch companion"))
+            }
+        }
+
+        override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+            when (action) {
+                R.id.pp_action_crew -> {
+                    if (canSwitchCompanion()) openFan(fromAccessibility = true)
+                    return true
+                }
+                AccessibilityNodeInfo.ACTION_CLICK -> {
+                    if (bubble?.isPoofing != true) {
+                        if (fanOpen()) closeFan() else onBubbleTap()
+                    }
+                    return true
+                }
+            }
+            return super.performAccessibilityAction(host, action, args)
+        }
+    }
+
+    // ---------------------------------------------------------------- crew fan (v0.5)
+
+    private class FanMember(val companion: Companion, val view: ImageView)
+
+    private val fanMembers = mutableListOf<FanMember>()
+    private var fanHover: FanMember? = null
+    private val fanTimeout = Runnable { closeFan() }
+
+    private fun fanOpen() = fanMembers.isNotEmpty()
+
+    private fun canSwitchCompanion() = !closing && Crew.members.size > 1 &&
+        (state == BubbleState.IDLE || state == BubbleState.DONE || state == BubbleState.ERROR ||
+            state == BubbleState.SPEAKING)
+
+    /** The other companions fan out in an arc beside the bubble, on the side away from the edge. */
+    private fun openFan(fromAccessibility: Boolean) {
+        closeFan()
+        val others = Crew.members.filter { it.id != active.id }
+        if (others.isEmpty()) return
+        hideCard()
+        val size = dp(60)
+        val s = screen()
+        val bcx = bubbleParams.x + bubbleSize / 2
+        val bcy = bubbleParams.y + bubbleSize / 2
+        val towardLeft = bcx > s.width() / 2
+        val radius = bubbleSize / 2 + dp(12) + size / 2
+        val step = 50.0
+        others.forEachIndexed { i, c ->
+            // 0° points away from the edge; members spread above and below that line.
+            val offset = Math.toRadians((i - (others.size - 1) / 2.0) * step)
+            val dirX = if (towardLeft) -1 else 1
+            val cx = (bcx + dirX * radius * cos(offset)).roundToInt().coerceIn(size / 2, s.width() - size / 2)
+            val cy = (bcy + radius * sin(offset)).roundToInt().coerceIn(size / 2, s.height() - size / 2)
+            val v = ImageView(this).apply {
+                setImageBitmap(BubbleView.bitmap(this@BubbleService, c.frames.getValue("idle")))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0xAA202124.toInt())
+                    setStroke(dp(2), 0xCCFFFFFF.toInt())
+                }
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                contentDescription = c.label
+                setOnClickListener { closeFan(); selectCompanion(c) } // TalkBack (or a later tap)
+                alpha = 0f; scaleX = 0.5f; scaleY = 0.5f
+                animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(140).start()
+            }
+            val p = overlayParams(size, size).apply {
+                x = cx - size / 2
+                y = cy - size / 2
+            }
+            runCatching { wm.addView(v, p); fanMembers += FanMember(c, v) }
+        }
+        if (fromAccessibility) {
+            main.postDelayed(fanTimeout, FAN_A11Y_TIMEOUT_MS)
+            bubble?.announceForAccessibility("Companions: " + others.joinToString(", ") { it.label })
+            fanMembers.firstOrNull()?.view?.post {
+                fanMembers.firstOrNull()?.view?.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            }
+        }
+    }
+
+    private fun closeFan() {
+        main.removeCallbacks(fanTimeout)
+        fanMembers.forEach { m -> runCatching { wm.removeView(m.view) } }
+        fanMembers.clear()
+        fanHover = null
+    }
+
+    private fun centerOnScreen(v: View): Pair<Float, Float>? {
+        if (v.width == 0) return null
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return Pair(loc[0] + v.width / 2f, loc[1] + v.height / 2f)
+    }
+
+    /** The fan member under the finger, or null (nothing, or back on the bubble). */
+    private fun fanMemberAt(ev: MotionEvent): Companion? {
+        val b = bubble
+        if (b != null) {
+            val c = centerOnScreen(b)
+            if (c != null && hypot(ev.rawX - c.first, ev.rawY - c.second) < bubbleSize / 2f) return null
+        }
+        var best: FanMember? = null
+        var bestD = dp(48).toFloat() // generous hit radius around each 60 dp member
+        for (m in fanMembers) {
+            val c = centerOnScreen(m.view) ?: continue
+            val d = hypot(ev.rawX - c.first, ev.rawY - c.second)
+            if (d < bestD) { best = m; bestD = d }
+        }
+        return best?.companion
+    }
+
+    private fun hoverFan(ev: MotionEvent) {
+        val id = fanMemberAt(ev)?.id
+        val now = fanMembers.firstOrNull { it.companion.id == id }
+        if (now === fanHover) return
+        fanHover?.view?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(90)?.start()
+        fanHover = now
+        if (now != null) {
+            now.view.animate().scaleX(1.2f).scaleY(1.2f).setDuration(90).start()
+            now.view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    /** Makes [c] the bubble (~200 ms swap), remembers it, and starts listening right away. */
+    private fun selectCompanion(c: Companion) {
+        if (closing || !canSwitchCompanion()) return
+        speaker?.stop()
+        hideCard()
+        if (c.id != active.id) {
+            active = c
+            Prefs.setActiveCompanion(this, c.id) // prefsListener sees the same id and does nothing
+            bubble?.swapTo(c)
+        }
+        bubble?.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        startListening()
     }
 
     private fun showCloseTarget() {
@@ -426,13 +607,6 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         return true
     }
 
-    private fun switchLanguage() {
-        val next = Prefs.toggleInputLanguage(this) // prefsListener updates the badge
-        lastFrench = null // the info card isn't a translation, so tapping it shouldn't replay
-        val label = if (next == "pt") "Input: Português (Brasil)" else "Input: English"
-        showCard("", label, "", error = false)
-    }
-
     private fun onBubbleTap() {
         when (state) {
             BubbleState.IDLE, BubbleState.DONE, BubbleState.ERROR -> startListening()
@@ -465,7 +639,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         awaitingRecognition = false
         tStopTap = 0L
         setState(BubbleState.LISTENING)
-        speech?.start(Prefs.inputLanguage(this))
+        speech?.start(active.inputLanguage)
     }
 
     private val recognizerWatchdog = Runnable {
@@ -486,32 +660,29 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         if (endedEarly || tStopTap == 0L) tStopTap = now // recognizer stopped on its own
         recognitionMs = now - tStopTap
         lastEnglish = text
-        setState(BubbleState.THINKING)
+        // What happens next belongs to the active companion (translators call presentTranslation).
+        active.onSpeech(this, text, endedEarly)
+    }
 
-        val tTranslate = SystemClock.elapsedRealtime()
-        val language = Prefs.inputLanguage(this)
-        Translator.translateAsync(this, text, language) { result ->
-            if (!running || closing) return@translateAsync
-            translationMs = SystemClock.elapsedRealtime() - tTranslate
-            result.onSuccess { french ->
-                lastFrench = french
-                val lines = listOf(
-                    if (endedEarly) "(stopped on silence)" else "",
-                    wordHint(),
-                    timingLine(null),
-                ).filter { it.isNotEmpty() }
-                showCard(text, french, lines.joinToString("\n"), error = false, words = WordCard(text, french, language))
-                if (Prefs.textOnly(this)) {
-                    setState(BubbleState.DONE)
-                } else {
-                    // Stay on the thinking face until audio actually starts (onSpeechStart).
-                    speaker?.speak(french)?.let { err ->
-                        setState(BubbleState.DONE)
-                        showCard(text, "$french\n⚠ $err", timingLine(null), error = false, words = wordCard)
-                    }
-                }
-            }.onFailure { e ->
-                showError(e.message ?: "Translation failed", english = text)
+    override fun presentTranslation(
+        source: String, french: String, language: String, endedEarly: Boolean, translationMs: Long,
+    ) {
+        this.translationMs = translationMs
+        lastFrench = french
+        val lines = listOf(
+            if (endedEarly) "(stopped on silence)" else "",
+            Spend.warningLine(this),
+            wordHint(),
+            timingLine(null),
+        ).filter { it.isNotEmpty() }
+        showCard(source, french, lines.joinToString("\n"), error = false, words = WordCard(source, french, language))
+        if (Prefs.textOnly(this)) {
+            setState(BubbleState.DONE)
+        } else {
+            // Stay on the thinking face until audio actually starts (onSpeechStart).
+            speaker?.speak(french)?.let { err ->
+                setState(BubbleState.DONE)
+                showCard(source, "$french\n⚠ $err", timingLine(null), error = false, words = wordCard)
             }
         }
     }
@@ -560,7 +731,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener {
         scheduleCardFade()
     }
 
-    private fun showError(message: String, english: String = "") {
+    override fun showError(message: String, english: String) {
         setState(BubbleState.ERROR)
         showCard(english, message, "", error = true) // angry face stays until the card fades
     }

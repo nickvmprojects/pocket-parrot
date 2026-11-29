@@ -15,28 +15,29 @@ import kotlin.random.Random
 enum class BubbleState { IDLE, LISTENING, THINKING, SPEAKING, DONE, ERROR }
 
 /**
- * The floating character. One Handler-driven frame scheduler swaps bitmaps per state
- * (see HANDOFF_v0.2-bubble.md), plus code-drawn badges:
- *  - language badge (EN / PT), always visible, bottom-left
- *  - mic badge while listening, bottom-right, gentle alpha pulse
- *  - a ring that fills while the user holds the bubble to switch language
+ * The floating character for the active [Companion]. One Handler-driven frame scheduler swaps
+ * bitmaps per state (see HANDOFF_v0.2-bubble.md), plus a code-drawn mic badge while listening.
+ * The language now comes from which companion is shown, so there's no EN/PT badge (v0.5).
  */
-class BubbleView(context: Context) : View(context) {
+class BubbleView(context: Context, companion: Companion) : View(context) {
+
+    companion object {
+        /** Decoded frames, shared across views and companion swaps. */
+        private val cache = HashMap<Int, Bitmap>()
+
+        fun bitmap(context: Context, res: Int): Bitmap =
+            cache.getOrPut(res) { BitmapFactory.decodeResource(context.resources, res) }
+    }
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float) = v * density
 
-    private val frames: Map<String, Bitmap> = mapOf(
-        "idle" to R.drawable.bubble_idle_01,
-        "blink" to R.drawable.bubble_blink_01,
-        "listen1" to R.drawable.bubble_listen_01,
-        "listen2" to R.drawable.bubble_listen_02,
-        "speak2" to R.drawable.bubble_speak_02,
-        "speak3" to R.drawable.bubble_speak_03,
-        "think" to R.drawable.bubble_think_01,
-        "done" to R.drawable.bubble_done_01,
-        "error" to R.drawable.bubble_error_01,
-    ).mapValues { BitmapFactory.decodeResource(resources, it.value) }
+    var companion: Companion = companion
+        private set
+
+    private var frames: Map<String, Bitmap> = load(companion)
+
+    private fun load(c: Companion) = c.frames.mapValues { bitmap(context, it.value) }
 
     private var current: Bitmap = frames.getValue("idle")
     private val frameHandler = Handler(Looper.getMainLooper())
@@ -46,18 +47,6 @@ class BubbleView(context: Context) : View(context) {
 
     var state = BubbleState.IDLE
         private set
-
-    // ---- language badge
-    private var language = "EN"
-    private var badgeScale = 1f
-    private val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt()
-        textAlign = Paint.Align.CENTER
-        isFakeBoldText = true
-        textSize = dp(11f)
-    }
-    private val badgeRect = RectF()
 
     // ---- mic badge
     private var micAlpha = 1f
@@ -75,21 +64,9 @@ class BubbleView(context: Context) : View(context) {
         addUpdateListener { micAlpha = it.animatedValue as Float; invalidate() }
     }
 
-    // ---- hold-to-switch ring
-    private var holdProgress = 0f
-    private val holdTrack = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(4f)
-        color = 0x55000000
+    init {
+        updateDescription()
     }
-    private val holdArc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(4f)
-        strokeCap = Paint.Cap.ROUND
-        color = 0xFFFFFFFF.toInt()
-    }
-    private val holdRect = RectF()
-    private var holdAnim: ValueAnimator? = null
 
     // ------------------------------------------------------------ public API
 
@@ -115,38 +92,29 @@ class BubbleView(context: Context) : View(context) {
             BubbleState.DONE -> show("done")
             BubbleState.ERROR -> show("error")
         }
-        contentDescription = "Pocket Parrot: " + s.name.lowercase() + ", input " + language
+        updateDescription()
     }
 
-    fun setLanguage(code: String, flash: Boolean) {
-        language = code
-        if (flash) {
-            ValueAnimator.ofFloat(1f, 1.6f, 1f).apply {
-                duration = 450
-                addUpdateListener { badgeScale = it.animatedValue as Float; invalidate() }
-                start()
-            }
-        }
-        invalidate()
+    private fun updateDescription() {
+        contentDescription = "Pocket Parrot, " + companion.label + ": " + state.name.lowercase()
     }
 
-    /** Starts the fill ring; it only becomes visible after a short delay so normal taps don't flicker. */
-    fun startHold(totalMs: Long) {
-        cancelHold()
-        val delay = 300L
-        holdAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            startDelay = delay
-            duration = totalMs - delay
-            addUpdateListener { holdProgress = it.animatedValue as Float; invalidate() }
-            start()
-        }
+    /** Switches character instantly (frames for the current state). */
+    fun setCompanion(c: Companion) {
+        companion = c
+        frames = load(c)
+        val s = state
+        state = BubbleState.ERROR.takeIf { s == BubbleState.IDLE } ?: BubbleState.IDLE // force a refresh
+        setState(s)
     }
 
-    fun cancelHold() {
-        holdAnim?.cancel()
-        holdAnim = null
-        holdProgress = 0f
-        invalidate()
+    /** ~200 ms swap: shrink, change character, grow back. */
+    fun swapTo(c: Companion) {
+        animate().cancel()
+        animate().scaleX(0.4f).scaleY(0.4f).alpha(0.3f).setDuration(100).withEndAction {
+            setCompanion(c)
+            animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(100).start()
+        }.start()
     }
 
     // ---- poof (fast close)
@@ -164,7 +132,6 @@ class BubbleView(context: Context) : View(context) {
     fun poof(onEnd: () -> Unit) {
         frameHandler.removeCallbacksAndMessages(null)
         micAnim.cancel()
-        cancelHold()
         ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 350
             addUpdateListener { poofProgress = it.animatedValue as Float; invalidate() }
@@ -212,7 +179,6 @@ class BubbleView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         frameHandler.removeCallbacksAndMessages(null)
         micAnim.cancel()
-        cancelHold()
         super.onDetachedFromWindow()
     }
 
@@ -254,20 +220,6 @@ class BubbleView(context: Context) : View(context) {
         dst.set(0f, 0f, w, h)
         canvas.drawBitmap(current, null, dst, bitmapPaint)
 
-        // Language badge (bottom-left)
-        val bw = dp(28f)
-        val bh = dp(18f)
-        canvas.save()
-        canvas.scale(badgeScale, badgeScale, dp(2f) + bw / 2, h - dp(2f) - bh / 2)
-        badgeRect.set(dp(2f), h - dp(2f) - bh, dp(2f) + bw, h - dp(2f))
-        badgeFill.color = if (language == "PT") 0xF02E7D32.toInt() else 0xF01565C0.toInt()
-        canvas.drawRoundRect(badgeRect, bh / 2, bh / 2, badgeFill)
-        canvas.drawText(
-            language, badgeRect.centerX(),
-            badgeRect.centerY() - (badgeText.descent() + badgeText.ascent()) / 2, badgeText
-        )
-        canvas.restore()
-
         // Mic badge (bottom-right) while listening
         if (state == BubbleState.LISTENING) {
             val r = dp(12f)
@@ -283,12 +235,5 @@ class BubbleView(context: Context) : View(context) {
             canvas.drawLine(cx, cy + r * 0.35f, cx, cy + r * 0.6f, micStroke)
         }
 
-        // Hold-to-switch ring
-        if (holdProgress > 0f) {
-            val inset = dp(4f)
-            holdRect.set(inset, inset, w - inset, h - inset)
-            canvas.drawOval(holdRect, holdTrack)
-            canvas.drawArc(holdRect, -90f, 360f * holdProgress, false, holdArc)
-        }
     }
 }

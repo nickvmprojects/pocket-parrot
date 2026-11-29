@@ -24,14 +24,14 @@ object Prefs {
     fun setSpeechEngine(c: Context, lang: String, v: String) =
         sp(c).edit().putString("speech_engine_$lang", v).apply()
 
-    /** Spoken input language: "en" (English) or "pt" (Brazilian Portuguese). */
-    fun inputLanguage(c: Context): String = if (sp(c).getString("input_lang", "en") == "pt") "pt" else "en"
-    fun setInputLanguage(c: Context, v: String) = sp(c).edit().putString("input_lang", v).apply()
-    fun toggleInputLanguage(c: Context): String {
-        val next = if (inputLanguage(c) == "pt") "en" else "pt"
-        setInputLanguage(c, next)
-        return next
-    }
+    /**
+     * Id of the active companion (see Crew). Remembered across restarts. Before v0.5 the bubble
+     * had an input language instead; a saved "pt" maps to the Portuguese translator.
+     */
+    fun activeCompanion(c: Context): String =
+        sp(c).getString("active_companion", null)
+            ?: if (sp(c).getString("input_lang", "en") == "pt") "translator_pt" else "translator_en"
+    fun setActiveCompanion(c: Context, id: String) = sp(c).edit().putString("active_companion", id).apply()
 
     fun registerListener(c: Context, l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
         sp(c).registerOnSharedPreferenceChangeListener(l)

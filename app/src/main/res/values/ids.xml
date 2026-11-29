@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TalkBack custom action on the bubble: open the crew fan -->
+    <item name="pp_action_crew" type="id" />
+</resources>

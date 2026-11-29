@@ -33,7 +33,9 @@ class MainActivity : Activity(), Speaker.Listener {
     private lateinit var keyField: EditText
     private lateinit var testResult: TextView
     private lateinit var startButton: Button
-    private lateinit var languageButton: Button
+    private lateinit var companionButton: Button
+    private lateinit var spendSummary: TextView
+    private lateinit var spendDetails: TextView
     private lateinit var speaker: Speaker
     private val permissionRows = mutableListOf<PermissionRow>()
 
@@ -58,7 +60,7 @@ class MainActivity : Activity(), Speaker.Listener {
         setContentView(scroll)
 
         col.addView(text("Pocket Parrot", 26f, bold = true))
-        col.addView(text("v${BuildConfig.VERSION_NAME} · say it in English, hear it in Canadian French", 13f))
+        col.addView(text("v${BuildConfig.VERSION_NAME} · say it in English or Portuguese, hear it in Canadian French", 13f))
 
         // 1. API key
         col.addView(header("1. Claude API key"))
@@ -108,24 +110,83 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(startButton)
         col.addView(
             text(
-                "Tap the bubble and speak English. Tap again to hear it in French. " +
-                    "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. Tap the bubble 7 times fast to close it. " +
-                    "Hold the bubble 2 seconds to switch between English and Portuguese. " +
-                    "To close: drag the bubble onto the ✕ at the bottom, or use Stop in the notification.",
+                "Tap the bubble and speak. Tap again to hear it in French. " +
+                    "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. " +
+                    "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over and starts listening " +
+                    "(the blond kid translates English, the dark-haired kid translates Portuguese). Let go anywhere else to cancel. " +
+                    "To close: tap the bubble 7 times fast, drag it onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
             )
         )
 
         // Settings
         col.addView(header("Settings"))
-        languageButton = button("") {
-            Prefs.toggleInputLanguage(this)
+        companionButton = button("") {
+            val crew = Crew.members
+            val i = crew.indexOfFirst { it.id == Crew.active(this).id }
+            Prefs.setActiveCompanion(this, crew[(i + 1) % crew.size].id)
             refresh()
         }
-        col.addView(languageButton)
-        col.addView(text("You can also hold the bubble for 2 seconds to switch.", 12f))
+        col.addView(companionButton)
+        col.addView(text("You can also hold the bubble and slide onto another companion.", 12f))
         col.addView(toggle("Text only (no audio)", Prefs.textOnly(this)) { Prefs.setTextOnly(this, it) })
         col.addView(toggle("Show timings", Prefs.showTimings(this)) { Prefs.setShowTimings(this, it) })
+
+        // Spend meter (shared by every companion)
+        col.addView(header("Claude spend"))
+        spendSummary = text("", 16f, bold = true)
+        col.addView(spendSummary)
+        spendDetails = text("", 12f)
+        col.addView(spendDetails)
+        col.addView(
+            text(
+                "A card warns at 80%. At 100%, Claude features pause until the 1st of the month. " +
+                    "Also set a monthly spend limit in the Anthropic Console as a backstop.",
+                12f
+            )
+        )
+        col.addView(numberField("Monthly budget ($)", Spend.budget(this)) { Spend.setBudget(this, it); refreshSpend() })
+        col.addView(numberField("Price per million input tokens ($)", Spend.priceIn(this)) { Spend.setPriceIn(this, it); refreshSpend() })
+        col.addView(numberField("Price per million output tokens ($)", Spend.priceOut(this)) { Spend.setPriceOut(this, it); refreshSpend() })
+        col.addView(text("Defaults: Claude Haiku 5.5, $0.10 in / $0.50 out (Nov 2026). Edit if Anthropic changes prices.", 12f))
+    }
+
+    private fun refreshSpend() {
+        spendSummary.text = Spend.summary(this)
+        spendSummary.setTextColor(
+            when {
+                Spend.overBudget(this) -> 0xFFD93025.toInt()
+                Spend.fraction(this) >= 0.8 -> 0xFFF9A825.toInt()
+                else -> spendDetails.currentTextColor
+            }
+        )
+        spendDetails.text = Spend.details(this)
+    }
+
+    private fun numberField(label: String, value: Double, onChange: (String) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(text(label, 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(value.toBigDecimal().stripTrailingZeros().toPlainString())
+            minWidth = dp(90)
+            isSingleLine = true
+            contentDescription = label
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val v = s?.toString().orEmpty()
+                    if (v.toDoubleOrNull() != null) onChange(v)
+                }
+            })
+        })
+        return row
     }
 
     override fun onResume() {
@@ -152,8 +213,8 @@ class MainActivity : Activity(), Speaker.Listener {
             row.button.isEnabled = !ok
         }
         startButton.text = if (BubbleService.running) "Stop bubble" else "Start bubble"
-        languageButton.text = "I speak: " +
-            (if (Prefs.inputLanguage(this) == "pt") "Português (Brasil)" else "English") + "  ·  tap to switch"
+        companionButton.text = "Companion: " + Crew.active(this).label + "  ·  tap to switch"
+        refreshSpend()
     }
 
     // ---------------------------------------------------------------- actions
@@ -179,6 +240,7 @@ class MainActivity : Activity(), Speaker.Listener {
         Translator.translateAsync(this, "Hello, how are you?", "en") { result ->
             if (isDestroyed) return@translateAsync
             val ms = SystemClock.elapsedRealtime() - t0
+            refreshSpend()
             result.onSuccess { french ->
                 testResult.text = "✓ $french  ($ms ms)"
                 speaker.speak(french)?.let { testResult.append("\n⚠ $it") }

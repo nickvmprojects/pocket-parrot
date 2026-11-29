@@ -39,10 +39,10 @@ object Translator {
 
     /** Runs on a background thread; [done] is called on the main thread. */
     fun translateAsync(context: Context, text: String, language: String, done: (Result<String>) -> Unit) {
-        val key = Prefs.apiKey(context)
+        val app = context.applicationContext
         val source = sourceName(language)
         Thread {
-            val result = runCatching { call(key, translatePrompt(source), text, maxTokens = 300) }
+            val result = runCatching { call(app, translatePrompt(source), text, maxTokens = 300) }
             main.post { done(result) }
         }.start()
     }
@@ -58,7 +58,7 @@ object Translator {
         language: String,
         done: (Result<Map<Int, List<Int>>>) -> Unit,
     ) {
-        val key = Prefs.apiKey(context)
+        val app = context.applicationContext
         val user = buildString {
             append("SOURCE (").append(sourceName(language)).append("):\n")
             sourceTokens.forEachIndexed { i, t -> append(i).append(' ').append(t).append('\n') }
@@ -67,7 +67,7 @@ object Translator {
         }
         Thread {
             val result = runCatching {
-                val reply = call(key, ALIGN_PROMPT, user, maxTokens = 1500)
+                val reply = call(app, ALIGN_PROMPT, user, maxTokens = 1500)
                 parseLinks(reply, sourceTokens.size, frenchTokens.size)
             }
             main.post { done(result) }
@@ -92,15 +92,18 @@ object Translator {
 
     // ------------------------------------------------------------------ HTTP
 
-    private fun call(apiKey: String, system: String, user: String, maxTokens: Int): String {
+    private fun call(context: Context, system: String, user: String, maxTokens: Int): String {
+        val apiKey = Prefs.apiKey(context)
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
+        // Shared monthly cap for every companion (see Spend).
+        if (Spend.overBudget(context)) throw TranslationException(Spend.BUDGET_REACHED)
         // We ask for low temperature and no extended thinking (thinking can use up the whole
         // reply budget and leave no text). If the model rejects either setting, drop it and retry.
         var temperature = true
         var thinkingOff = true
         repeat(3) {
             try {
-                return request(apiKey, system, user, maxTokens, temperature, thinkingOff)
+                return request(context, apiKey, system, user, maxTokens, temperature, thinkingOff)
             } catch (e: SettingRejected) {
                 when (e.setting) {
                     "temperature" -> temperature = false
@@ -114,7 +117,7 @@ object Translator {
     private class SettingRejected(val setting: String) : Exception()
 
     private fun request(
-        apiKey: String, system: String, user: String, maxTokens: Int,
+        context: Context, apiKey: String, system: String, user: String, maxTokens: Int,
         withTemperature: Boolean, thinkingOff: Boolean,
     ): String {
         val json = JSONObject()
@@ -172,6 +175,12 @@ object Translator {
         }
 
         val reply = JSONObject(text)
+        // Billed whether or not the reply has text: add it to the spend meter.
+        reply.optJSONObject("usage")?.let { u ->
+            val input = u.optLong("input_tokens") + u.optLong("cache_creation_input_tokens") +
+                u.optLong("cache_read_input_tokens")
+            Spend.record(context, input, u.optLong("output_tokens"))
+        }
         val content = reply.optJSONArray("content") ?: JSONArray()
         for (i in 0 until content.length()) {
             val block = content.getJSONObject(i)

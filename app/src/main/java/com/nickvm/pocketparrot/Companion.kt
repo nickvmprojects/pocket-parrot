@@ -1,0 +1,96 @@
+package com.nickvm.pocketparrot
+
+import android.content.Context
+import android.os.SystemClock
+
+/**
+ * A crew member. The bubble/fan host (BubbleService) owns the shared services: overlay windows,
+ * mic + SpeechRecognizer, Claude HTTP client, TTS, audio focus and the spend meter. A companion
+ * owns its frames, its label and what happens after speech recognition.
+ *
+ * To add a companion (notes, groceries…): implement this, add frames named
+ * bubble_<id>_<frame>.png, and append it to [Crew.members].
+ */
+interface Companion {
+    /** Stable id, saved in prefs to remember the active companion. */
+    val id: String
+    /** Spoken label (TalkBack) and on-screen name, e.g. "English to French". */
+    val label: String
+    /** Speech recognizer input language: "en" or "pt". */
+    val inputLanguage: String
+    /** Frame name -> drawable. Keys: idle, blink, listen1, listen2, speak2, speak3, think, done, error. */
+    val frames: Map<String, Int>
+    /** Called with the recognized text once the user stops talking. */
+    fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean)
+}
+
+/** What a companion may ask of the host. */
+interface CompanionHost {
+    val context: Context
+    /** False once the service is stopping or poofing: drop late callbacks. */
+    fun isAlive(): Boolean
+    fun setBubbleState(s: BubbleState)
+    fun showError(message: String, english: String = "")
+    /** Shows the word card for a translation and speaks it (shared translator card). */
+    fun presentTranslation(source: String, french: String, language: String, endedEarly: Boolean, translationMs: Long)
+}
+
+/** Translator: speech in [inputLanguage] -> spoken Canadian French. */
+class TranslatorCompanion(
+    override val id: String,
+    override val label: String,
+    override val inputLanguage: String,
+    override val frames: Map<String, Int>,
+) : Companion {
+
+    override fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean) {
+        host.setBubbleState(BubbleState.THINKING)
+        val t0 = SystemClock.elapsedRealtime()
+        Translator.translateAsync(host.context, text, inputLanguage) { result ->
+            if (!host.isAlive()) return@translateAsync
+            val ms = SystemClock.elapsedRealtime() - t0
+            result.onSuccess { french -> host.presentTranslation(text, french, inputLanguage, endedEarly, ms) }
+                .onFailure { e -> host.showError(e.message ?: "Translation failed", english = text) }
+        }
+    }
+
+    companion object {
+        val EN = TranslatorCompanion(
+            "translator_en", "English to French", "en",
+            mapOf(
+                "idle" to R.drawable.bubble_en_idle_01,
+                "blink" to R.drawable.bubble_en_blink_01,
+                "listen1" to R.drawable.bubble_en_listen_01,
+                "listen2" to R.drawable.bubble_en_listen_02,
+                "speak2" to R.drawable.bubble_en_speak_02,
+                "speak3" to R.drawable.bubble_en_speak_03,
+                "think" to R.drawable.bubble_en_think_01,
+                "done" to R.drawable.bubble_en_done_01,
+                "error" to R.drawable.bubble_en_error_01,
+            )
+        )
+        val PT = TranslatorCompanion(
+            "translator_pt", "Portuguese to French", "pt",
+            mapOf(
+                "idle" to R.drawable.bubble_pt_idle_01,
+                "blink" to R.drawable.bubble_pt_blink_01,
+                "listen1" to R.drawable.bubble_pt_listen_01,
+                "listen2" to R.drawable.bubble_pt_listen_02,
+                "speak2" to R.drawable.bubble_pt_speak_02,
+                "speak3" to R.drawable.bubble_pt_speak_03,
+                "think" to R.drawable.bubble_pt_think_01,
+                "done" to R.drawable.bubble_pt_done_01,
+                "error" to R.drawable.bubble_pt_error_01,
+            )
+        )
+    }
+}
+
+/** The crew, as data. Order = order in the fan. */
+object Crew {
+    val members: List<Companion> = listOf(TranslatorCompanion.EN, TranslatorCompanion.PT)
+
+    fun get(id: String): Companion = members.firstOrNull { it.id == id } ?: members.first()
+
+    fun active(c: Context): Companion = get(Prefs.activeCompanion(c))
+}
