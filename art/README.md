@@ -15,7 +15,7 @@ Everything needed to rebuild and edit the bubble characters, without the chat th
 
 **Rule for hats and accessories:** a hat layer holds only the hat. Hair drawn around it (strands under a cuff, locks over a band) goes in a separate hair layer, so a hair colour change never leaves old-colour strands behind.
 
-**Known label issue (layers v0.1):** the chin outline and some face creases (error_01) are labelled `hair`. `hatless.py` relabels them (`jaw_line`, `face_lines`) in its own labels; fold that into `layers.py` later.
+**Label fix (layers v0.2, 2026-11-29):** `layers.py` now relabels the chin outline and small face creases (error_01) that the colour rules called `hair` as `outline` (`fix_hair_on_face`). notetaker, reviewer, crew_v09 and hatless outputs are unchanged; `hatless.py` keeps its own copy of the fix as a safety net.
 
 App frames are the 512 px outputs downscaled (Lanczos) to 264×264 as `app/src/main/res/drawable-nodpi/bubble_<id>_<frame>.png`.
 

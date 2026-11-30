@@ -169,6 +169,33 @@ def segment(path):
     return lab, fold
 
 
+
+def fix_hair_on_face(lab):
+    """v0.2 (2026-11-29): the colour rules call some dark brown face lines 'hair'. Relabel as outline:
+    (1) the chin outline: hair right under the lowest face skin in its column, within 10 px of the face;
+    (2) small hair blobs (<= 400 px) whose 2 px ring is mostly face parts (frown creases in error_01).
+    Found when hatless.py recoloured hair by label and the chin and creases turned pink."""
+    hair = lab == ID['hair']
+    face = np.isin(lab, [ID['face_skin'], ID['blush'], ID['mouth']])
+    near = ndimage.binary_dilation(face, iterations=10)
+    below = np.zeros_like(face)
+    for x in range(lab.shape[1]):
+        ys = np.nonzero(face[:, x])[0]
+        if len(ys): below[ys.max() + 1:, x] = True
+    lab[hair & below & near] = ID['outline']
+    hair = lab == ID['hair']
+    facey = np.isin(lab, [ID[n] for n in ('face_skin', 'forehead_skin', 'blush', 'brow', 'eye_white',
+                                          'iris', 'eye_dark', 'mouth', 'extra')])
+    blobs, n = ndimage.label(hair)
+    for i in range(1, n + 1):
+        blob = blobs == i
+        if blob.sum() > 400: continue
+        ring = ndimage.binary_dilation(blob, iterations=2) & ~blob
+        if ring.sum() and (ring & facey).sum() / ring.sum() > 0.6:
+            lab[blob] = ID['outline']
+    return lab
+
+
 def stats(lab):
     out = {}
     for i, (name, _) in PARTS.items():
@@ -203,6 +230,7 @@ if __name__ == '__main__':
     d = ImageDraw.Draw(sheet)
     for k, f in enumerate(FRAMES):
         lab, fold = segment(f'{base}/{f}.png')
+        lab = fix_hair_on_face(lab)
         Image.fromarray(lab, 'L').save(f'{out}/{f}.labels.png')
         meta['frames'][f] = {'tuque_fold_y': int(fold), 'parts': stats(lab)}
         x, y = (k % 5) * 260 + 5, (k // 5) * 280 + 5
