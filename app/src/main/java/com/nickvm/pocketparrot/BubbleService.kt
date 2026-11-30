@@ -522,8 +522,10 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         val bcx = bubbleParams.x + bubbleSize / 2
         val bcy = bubbleParams.y + bubbleSize / 2
         val towardLeft = bcx > s.width() / 2
-        val radius = bubbleSize / 2 + dp(12) + size / 2
-        val step = 50.0
+        // v0.10: with six others (seven in the crew) a wider ring and a tighter angle keep them apart.
+        val many = others.size > 5
+        val radius = bubbleSize / 2 + dp(if (many) 26 else 12) + size / 2
+        val step = if (many) 40.0 else 50.0
         others.forEachIndexed { i, c ->
             // 0° points away from the edge; members spread above and below that line.
             val offset = Math.toRadians((i - (others.size - 1) / 2.0) * step)
@@ -602,18 +604,35 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         }
     }
 
-    /** Makes [c] the bubble (~200 ms swap), remembers it, and starts listening right away. */
+    /**
+     * Makes [c] the bubble (~200 ms swap) and remembers it. v0.10: it does NOT start listening; it
+     * waits for a tap (ideas repo, confirmed by Nicholas 2026-11-29). The Idea reviewer still opens
+     * his page right away ([CompanionModule.selectOpensTap]).
+     */
     private fun selectCompanion(c: CompanionModule) {
         if (closing || !canSwitchCompanion()) return
         speaker?.stop()
         hideCard()
         if (c.id != active.id) {
+            active.onInterrupt(this)
             active = c
             Prefs.setActiveCompanion(this, c.id) // prefsListener sees the same id and does nothing
             bubble?.swapTo(c)
         }
         bubble?.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        startListening()
+        if (active.selectOpensTap && active.onTapInstead(this)) return
+        setState(BubbleState.IDLE)
+        bubble?.announceForAccessibility("${c.label}. Tap to talk.")
+        notifyIdleSoon() // e.g. Sage brings back an entry still waiting for Save/Discard
+    }
+
+    /** v0.10: the Screenshots companion hides everything for the moment a screenshot is taken. */
+    override fun setOverlaysHidden(hidden: Boolean) {
+        val v = if (hidden) View.INVISIBLE else View.VISIBLE
+        bubble?.visibility = v
+        companionCard?.visibility = v
+        if (cardShown) card?.visibility = v
+        if (hidden) closeFan()
     }
 
     private fun showCloseTarget() {

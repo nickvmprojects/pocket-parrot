@@ -416,4 +416,30 @@ object Ideas {
         }
         bumpUnsortedCount(c, -1)
     }
+
+    // ------------------------------------------------------------------ v0.10: refs pointers
+
+    /** Adds a Screenshots pointer entry under Pending in [file] (skipped if one for [key] is already there). */
+    fun addRefsPointer(c: Context, file: String, message: String, entry: String, key: String) {
+        val list = cachedProjects(c)
+        val project = list.projects.firstOrNull { it.file == file } ?: list.unsorted
+        updateFile(c, file, message, { newFile(project) }) { content ->
+            if (pendingEntries(file, content).any { it.title.startsWith(key) }) content
+            else insertPending(content, listOf(entry))
+        }
+        if (file == list.unsorted.file) bumpUnsortedCount(c, 1)
+    }
+
+    /** Moves the pointer entry for [key] from Pending to Done in [file], with [doneLine] added. */
+    fun refsPointerDone(c: Context, file: String, key: String, doneLine: String) {
+        var moved = false
+        updateFile(c, file, "refs pointer: ${key.removePrefix("New refs: ")} removed", null) { content ->
+            val e = pendingEntries(file, content).firstOrNull { it.title.startsWith(key) } ?: return@updateFile content
+            val (lines, _) = removeBlock(content, e) ?: return@updateFile content
+            insertDone(lines, edited(e, e.title, e.fixed, listOf(doneLine)))
+            moved = true
+            lines.joinToString("\n")
+        }
+        if (moved && file == cachedProjects(c).unsorted.file) bumpUnsortedCount(c, -1)
+    }
 }

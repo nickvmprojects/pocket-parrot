@@ -145,8 +145,11 @@ object Uploader {
             runCatching { JournalStore.push(c) }.onFailure { e -> if (error == null) error = asGitHub(e, "journal") }
             runCatching { QaLog.push(c) }.onFailure { e -> if (error == null) error = asGitHub(e, "questions log") }
             runCatching { Usage.pushWeeks(c) }.onFailure { e -> if (error == null) error = asGitHub(e, "usage") }
+            // v0.10: screenshot batches (refs repo), their pointers and removals.
+            runCatching { Refs.processQueue(c) }.onSuccess { e -> if (error == null) error = e }
+                .onFailure { e -> if (error == null) error = asGitHub(e, "screenshots") }
         }
-        val remaining = Notes.waiting(c) + JournalStore.toUpload(c) + QaLog.toUpload(c)
+        val remaining = Notes.waiting(c) + JournalStore.toUpload(c) + QaLog.toUpload(c) + ShotsStore.toUpload(c)
         return Result(pushed, remaining, error, waitingForBubble)
     }
 

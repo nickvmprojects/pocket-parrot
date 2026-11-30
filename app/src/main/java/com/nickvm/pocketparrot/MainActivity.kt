@@ -40,6 +40,7 @@ class MainActivity : Activity(), Speaker.Listener {
     private lateinit var githubResult: TextView
     private lateinit var waitingLine: TextView
     private lateinit var retryButton: Button
+    private lateinit var captureLine: TextView
     private lateinit var speaker: Speaker
     private val permissionRows = mutableListOf<PermissionRow>()
 
@@ -118,10 +119,10 @@ class MainActivity : Activity(), Speaker.Listener {
                 "Tap the bubble and speak; it keeps listening through pauses until you tap again. " +
                     "If it hears nothing for 15 s it stops by itself. Tap again to hear it in French. " +
                     "Tap while it speaks to stop. Tap the card to replay, or tap a word (or drag across several) to see what it matches. " +
-                    "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over and starts listening " +
+                    "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over; tap it to talk " +
                     "(the blond kid translates English, the dark-haired kid translates Portuguese, the ginger kid with spiral glasses files ideas, " +
                     "the kid with two pairs of glasses reviews waiting ideas, Sage in the green tuque and scarf keeps your journal, " +
-                    "and the kid with the big ? on his yellow tuque answers quick questions). Let go anywhere else to cancel. " +
+                    "the kid with the big ? on his yellow tuque answers quick questions, and the chestnut-haired kid with the camera takes screenshots). Let go anywhere else to cancel. " +
                     "While a Journal or Quick questions card is up, the bubble waits for it (Save/Discard, or ✕); the card moves with the bubble. " +
                     "To close: tap the bubble 7 times fast, drag it onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
@@ -202,6 +203,40 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(usageByCompanion)
         col.addView(text("Every Claude call is logged on the phone. A weekly summary goes to the ideas repo as usage/<year>-W<week>.md.", 12f))
         col.addView(button("Share usage log (CSV)") { shareUsage() })
+
+        // v0.10: Screenshots companion
+        col.addView(header("Screenshots"))
+        col.addView(
+            text(
+                "The kid with the camera captures screenshots as references (tap him → Capture). On his review page, say where they go; " +
+                    "Claude Haiku plans the filing from your words (it never sees the images) and they upload to a private repo, " +
+                    "with a pointer in the ideas repo so project chats find them.",
+                13f
+            )
+        )
+        captureLine = text("", 15f, bold = true)
+        col.addView(captureLine)
+        col.addView(button("Open Accessibility settings") {
+            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        })
+        col.addView(text("Turn on \"Pocket Parrot screenshot capture\". If the switch is greyed out, open App info → ⋮ → Allow restricted settings first.", 12f))
+        col.addView(button("Open App info") {
+            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+        })
+        col.addView(EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            hint = "Refs repo (${ShotsStore.DEFAULT_REPO})"
+            contentDescription = "Refs repo"
+            isSingleLine = true
+            setText(ShotsStore.repo(this@MainActivity))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) { ShotsStore.setRepo(this@MainActivity, s?.toString().orEmpty()) }
+            })
+        })
+        col.addView(text("Private repo for the screenshots. Your GitHub token needs Contents: read and write on it too.", 12f))
+        col.addView(button("Review screenshots") { startActivity(Intent(this, ShotsActivity::class.java)) })
 
         // v0.9: questions log
         col.addView(header("Quick questions"))
@@ -301,6 +336,11 @@ class MainActivity : Activity(), Speaker.Listener {
         companionButton.text = "Companion: " + Crew.active(this).label + "  ·  tap to switch"
         refreshSpend()
         refreshWaiting()
+        if (::captureLine.isInitialized) {
+            val on = CaptureService.enabled(this)
+            captureLine.text = if (on) "Screenshot capture: on ✓" else "Screenshot capture: off"
+            captureLine.setTextColor(if (on) 0xFF0F9D58.toInt() else 0xFFD93025.toInt())
+        }
     }
 
     // ---------------------------------------------------------------- actions
@@ -341,14 +381,16 @@ class MainActivity : Activity(), Speaker.Listener {
         val ok = Notes.needsChoice(this)
         val j = JournalStore.toUpload(this)
         val q = QaLog.toUpload(this)
+        val sh = ShotsStore.toUpload(this)
         waitingLine.text = listOfNotNull(
             if (n > 0) "Ideas waiting to upload: $n" else null,
             if (ok > 0) "Ideas waiting for your review: $ok (Idea reviewer)" else null,
             if (j > 0) "Journal entries waiting to upload: $j" else null,
             if (q > 0) "Questions waiting to upload: $q" else null,
+            if (sh > 0) "Screenshot batches waiting to upload: $sh" else null,
         ).joinToString("\n")
-        waitingLine.visibility = if (n > 0 || ok > 0 || j > 0 || q > 0) View.VISIBLE else View.GONE
-        retryButton.visibility = if (n > 0 || j > 0 || q > 0) View.VISIBLE else View.GONE
+        waitingLine.visibility = if (n > 0 || ok > 0 || j > 0 || q > 0 || sh > 0) View.VISIBLE else View.GONE
+        retryButton.visibility = if (n > 0 || j > 0 || q > 0 || sh > 0) View.VISIBLE else View.GONE
     }
 
     private fun testGithub() {

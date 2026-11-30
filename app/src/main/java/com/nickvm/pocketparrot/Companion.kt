@@ -53,6 +53,11 @@ interface CompanionModule {
     fun onListeningEnded(host: CompanionHost) {}
     /** Small count shown on the bubble and in the fan (0 = none). Must be cheap: it's read on draw. */
     fun badge(c: Context): Int = 0
+    /**
+     * v0.10: picking this companion from the fan runs its tap action right away (the Idea reviewer
+     * opens his page). Everyone else just takes over the bubble and waits for a tap.
+     */
+    val selectOpensTap: Boolean get() = false
 
     companion object {
         const val LOOP_FRAME_MS = 130L
@@ -84,6 +89,8 @@ interface CompanionHost {
     fun listenForFollowUp(): Boolean
     /** True when [c] is the bubble and it's idle with no card showing. */
     fun isIdleWith(c: CompanionModule): Boolean
+    /** v0.10: hide (or show again) the bubble and every card, e.g. while a screenshot is taken. */
+    fun setOverlaysHidden(hidden: Boolean)
 }
 
 /** Translator: speech in [inputLanguage] -> spoken Canadian French. */
@@ -142,7 +149,7 @@ object Crew {
     val members: List<CompanionModule> =
         listOf(
             TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion, ReviewerCompanion,
-            JournalCompanion, QuestionsCompanion,
+            JournalCompanion, QuestionsCompanion, ScreenshotsCompanion,
         )
 
     fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()

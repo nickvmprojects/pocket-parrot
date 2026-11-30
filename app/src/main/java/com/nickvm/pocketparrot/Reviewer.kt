@@ -31,6 +31,9 @@ object ReviewerCompanion : CompanionModule {
         host.setBubbleState(BubbleState.IDLE) // not reached: onTapInstead opens the page
     }
 
+    /** v0.10: choosing him from the fan still opens his page right away. */
+    override val selectOpensTap = true
+
     override fun onTapInstead(host: CompanionHost): Boolean {
         val c = host.context
         // Allowed from the bubble's service: the app holds "Display over other apps".
