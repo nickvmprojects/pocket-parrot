@@ -48,6 +48,8 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
     private var busy = false
 
     private lateinit var status: TextView
+    /** v0.10.2: planning, mic and upload messages show under the Speak / Plan filing row. */
+    private lateinit var planStatus: TextView
     private lateinit var queueHeader: TextView
     private lateinit var grid: LinearLayout
     private lateinit var discardSelected: Button
@@ -128,6 +130,8 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         twoTap(planButton, "Tap again to plan") { makePlan() }
         row.addView(planButton)
         col.addView(row)
+        planStatus = text("", 14f).apply { visibility = View.GONE }
+        col.addView(planStatus)
 
         planBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -177,7 +181,7 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
             val same = ids != null && ids.length() == queue.size && queue.indices.all { ids.optString(it) == queue[it].getString("id") }
             if (!same) {
                 ShotsStore.setPlan(this, null)
-                setStatus("The shots changed since the last plan: plan again.")
+                setPlanStatus("The shots changed since the last plan: plan again.")
             }
         }
         queueHeader.text = if (queue.isEmpty()) "Waiting: none" else "Waiting (${queue.size})"
@@ -280,13 +284,19 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
             val files = d.getJSONArray("files")
             val nums = (0 until files.length()).map { files.getJSONObject(it).getInt("shot") }
             val shotWord = if (nums.size == 1) "Shot" else "Shots"
-            planBox.addView(text("$shotWord ${nums.joinToString(", ")} → ${d.getString("project")} / ${d.getString("folder")}" +
+            planBox.addView(text("$shotWord ${ranges(nums)} → ${d.getString("project")} / ${d.getString("folder")}" +
                 if (d.optBoolean("new")) " (new folder)" else " (adds to it)", 15f, bold = true).apply { setPadding(0, dp(8), 0, 0) })
             planBox.addView(text(d.optString("summary"), 13f))
+            // Big batches (v0.10.2): only the naming pattern and the shots with notes.
+            val compact = queue.size > Refs.SMALL_BATCH
+            if (compact && files.length() > 0) {
+                val first = files.getJSONObject(0).getString("name")
+                planBox.addView(text("  Named like $first.jpg", 13f))
+            }
             for (k in 0 until files.length()) {
                 val f = files.getJSONObject(k)
                 val note = if (f.isNull("note")) "" else " — note: " + f.optString("note")
-                planBox.addView(text("  ${f.getString("name")}.jpg$note", 13f))
+                if (!compact || note.isNotEmpty()) planBox.addView(text("  ${f.getString("name")}.jpg$note", 13f))
             }
             pointers += d.getString("pointer_file")
         }
@@ -301,11 +311,25 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         row.addView(confirm)
         row.addView(button("Edit") {
             ShotsStore.setPlan(this, null)
-            setStatus("Plan dropped. Change the description and plan again.")
+            setPlanStatus("Plan dropped. Change the description and plan again.")
             render()
             description.requestFocus()
         })
         planBox.addView(row)
+    }
+
+    /** [1,2,3,5,7,8] → "1–3, 5, 7–8". */
+    private fun ranges(nums: List<Int>): String {
+        val sorted = nums.sorted()
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < sorted.size) {
+            var j = i
+            while (j + 1 < sorted.size && sorted[j + 1] == sorted[j] + 1) j++
+            out += if (j > i) "${sorted[i]}–${sorted[j]}" else "${sorted[i]}"
+            i = j + 1
+        }
+        return out.joinToString(", ")
     }
 
     private fun renderBatches() {
@@ -386,7 +410,7 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         val s = speech ?: SpeechInput(this, this).also { speech = it }
         listening = true
         micButton.text = "■ Stop"
-        setStatus("Listening… tap Stop when you're done.")
+        setPlanStatus("Listening… tap Stop when you're done.")
         s.start("en")
     }
 
@@ -401,31 +425,31 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
             description.setText(if (now.isEmpty()) add else "$now $add")
             description.setSelection(description.text.length)
         }
-        setStatus("")
+        setPlanStatus("")
     }
 
     override fun onSpeechError(code: Int, message: String) {
         listening = false
         micButton.text = "🎤 Speak"
-        setStatus("Couldn't hear that ($message). Try again or type it.")
+        setPlanStatus("Couldn't hear that ($message). Try again or type it.")
     }
 
     override fun onNothingHeard() {
         listening = false
         micButton.text = "🎤 Speak"
-        setStatus("Didn't hear anything.")
+        setPlanStatus("Didn't hear anything.")
     }
 
     private fun makePlan() {
         if (busy) return
         val queue = ShotsStore.queue(this)
         val desc = description.text.toString().trim()
-        if (queue.isEmpty()) return setStatus("No shots waiting.")
-        if (desc.isEmpty()) return setStatus("Say or type where they go first.")
-        if (!Ideas.online(this)) return setStatus("Needs internet to plan; your description is saved.")
+        if (queue.isEmpty()) return setPlanStatus("No shots waiting.")
+        if (desc.isEmpty()) return setPlanStatus("Say or type where they go first.")
+        if (!Ideas.online(this)) return setPlanStatus("Needs internet to plan; your description is saved.")
         busy = true
         planButton.isEnabled = false
-        setStatus("Planning…")
+        setPlanStatus("Planning…")
         val times = queue.map { it.optLong("createdAt") }
         Uploader.run(this, { Refs.plan(it, desc, queue.size, times) }) { r ->
             busy = false
@@ -433,8 +457,8 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
             r.onSuccess { plan ->
                 plan.put("shotIds", JSONArray(queue.map { it.getString("id") }))
                 ShotsStore.setPlan(this, plan)
-                setStatus("Check the plan, then Confirm.")
-            }.onFailure { e -> setStatus(e.message ?: "Couldn't plan that. Try again.") }
+                setPlanStatus("Check the plan, then Confirm.")
+            }.onFailure { e -> setPlanStatus(e.message ?: "Couldn't plan that. Try again.") }
             render()
         }
     }
@@ -447,20 +471,20 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         ShotsStore.setDraft(this, "")
         if (!Ideas.online(this)) {
             Uploader.schedule(this)
-            setStatus("Saved on the phone. It uploads when you're back online.")
+            setPlanStatus("Saved on the phone. It uploads when you're back online.")
             render()
             return
         }
         busy = true
-        setStatus("Uploading…")
+        setPlanStatus("Uploading…")
         render()
         Uploader.run(this, { c -> ids.forEach { Refs.pushBatch(c, it) } }) { r ->
             busy = false
             if (isDestroyed) return@run
-            r.onSuccess { setStatus("Filed ✓") }
+            r.onSuccess { setPlanStatus("Filed ✓") }
                 .onFailure { e ->
                     Uploader.schedule(this)
-                    setStatus((e.message ?: "Couldn't upload.") + " Saved on the phone; it'll upload automatically.")
+                    setPlanStatus((e.message ?: "Couldn't upload.") + " Saved on the phone; it'll upload automatically.")
                 }
             render()
         }
@@ -500,7 +524,15 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         }
     }
 
+    private fun setPlanStatus(s: String) {
+        status.text = ""
+        planStatus.text = s
+        planStatus.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
+        if (s.isNotEmpty()) window.decorView.announceForAccessibility(s)
+    }
+
     private fun setStatus(s: String) {
+        if (s.isNotEmpty() && this::planStatus.isInitialized) { planStatus.text = ""; planStatus.visibility = View.GONE }
         status.text = s
         if (s.isNotEmpty()) window.decorView.announceForAccessibility(s)
     }

@@ -154,6 +154,49 @@ object Refs {
 
     class PlanException(message: String) : Exception(message)
 
+    /** Up to this many shots Haiku names each file; above it, it only gives shot ranges (v0.10.2). */
+    const val SMALL_BATCH = 5
+
+    private val RANGE = Regex("^(\\d+)\\s*[-–]\\s*(\\d+)$")
+    private val DATE_PREFIX = Regex("^\\d{4}-\\d{2}-\\d{2}-")
+
+    /** "1-30, 35, 40-42" (or a JSON array of numbers) → shot numbers. */
+    private fun parseShots(v: Any?): List<Int> {
+        if (v is JSONArray) return (0 until v.length()).mapNotNull { v.opt(it)?.toString()?.trim()?.toIntOrNull() }
+        val out = mutableListOf<Int>()
+        v?.toString().orEmpty().split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }.forEach { part ->
+            val m = RANGE.find(part)
+            if (m != null) {
+                val a = m.groupValues[1].toInt()
+                val b = m.groupValues[2].toInt()
+                if (b - a in 0..2000) out += (a..b)
+            } else part.toIntOrNull()?.let { out += it }
+        }
+        return out
+    }
+
+    /** Turns a big-batch plan (ranges + notes) into the per-file shape [validate] checks (names left blank). */
+    private fun expandRanges(o: JSONObject): JSONObject {
+        val notes = HashMap<Int, String>()
+        o.optJSONArray("notes")?.let { a ->
+            for (i in 0 until a.length()) a.optJSONObject(i)?.let { n ->
+                val t = if (n.isNull("note")) "" else n.optString("note").trim()
+                if (n.optInt("shot", -1) > 0 && t.isNotEmpty()) notes[n.optInt("shot")] = t
+            }
+        }
+        val dests = o.optJSONArray("destinations") ?: return o
+        for (i in 0 until dests.length()) {
+            val d = dests.optJSONObject(i) ?: continue
+            if (d.has("files")) continue
+            val files = JSONArray()
+            parseShots(d.opt("shots")).forEach { s ->
+                files.put(JSONObject().put("shot", s).put("name", "").put("note", notes[s] ?: JSONObject.NULL))
+            }
+            d.put("files", files)
+        }
+        return o
+    }
+
     private fun slug(s: String, max: Int = 40): String =
         s.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-').take(max).trim('-')
 
@@ -180,21 +223,37 @@ object Refs {
             "- folder: reuse an existing folder (second part) only if the description clearly adds to it (\"new\": false); " +
             "else \"$today-<short-kebab-slug>\" (\"new\": true).\n" +
             "- pointer_file: the ideas project file for that destination (from the projects list), or \"${projects.unsorted.file}\" if none matches.\n" +
-            "- files: every shot exactly once across all destinations; name \"NN-short-name\" (NN = shot number, 2 digits, kebab-case, no extension).\n" +
-            "- note: ONLY when the description explicitly asks for a note about that shot; otherwise null. Use his words.\n" +
             "- summary: what the batch is, max 60 characters, English.\n" +
-            "Reply with JSON only: {\"destinations\":[{\"project\":\"…\",\"folder\":\"…\",\"new\":true,\"pointer_file\":\"…\"," +
-            "\"summary\":\"…\",\"files\":[{\"shot\":1,\"name\":\"01-…\",\"note\":null}]}],\"warnings\":[]}"
+            if (count <= SMALL_BATCH) {
+                "- files: every shot exactly once across all destinations; name \"NN-short-name\" (NN = shot number, 2 digits, kebab-case, no extension).\n" +
+                "- note: ONLY when the description explicitly asks for a note about that shot; otherwise null. Use his words.\n" +
+                "Reply with JSON only: {\"destinations\":[{\"project\":\"…\",\"folder\":\"…\",\"new\":true,\"pointer_file\":\"…\"," +
+                "\"summary\":\"…\",\"files\":[{\"shot\":1,\"name\":\"01-…\",\"note\":null}]}],\"warnings\":[]}"
+            } else {
+                // v0.10.2: big batches: shot ranges only (the app names the files), notes only where asked.
+                "- shots: which shots go there, as ranges, e.g. \"1-30, 35, 40-42\". Every shot exactly once across all destinations. " +
+                "Don't name files.\n" +
+                "- notes: ONLY for shots the description explicitly asks a note about, in his words; usually an empty list.\n" +
+                "Reply with compact JSON only: {\"destinations\":[{\"project\":\"…\",\"folder\":\"…\",\"new\":true,\"pointer_file\":\"…\"," +
+                "\"summary\":\"…\",\"shots\":\"1-30\"}],\"notes\":[{\"shot\":3,\"note\":\"…\"}],\"warnings\":[]}"
+            }
         val user = JSONObject().put("today", today).put("description", description).put("shots", shotsJson)
             .put("existing_refs_folders", JSONArray(folders)).put("ideas_projects", projJson).toString()
 
         var lastProblem = "Couldn't read that, try rewording."
+        // v0.10.2: the cap grows with the batch (54 shots overflowed the old 600).
+        val maxTokens = (800 + 80 * count).coerceAtMost(8000)
         repeat(2) {
             val reply = Usage.withAction("organize") {
-                Translator.call(c, ScreenshotsCompanion.id, system, user, maxTokens = 600)
+                Translator.callReply(c, ScreenshotsCompanion.id, system, user, maxTokens = maxTokens)
             }
-            val json = Regex("""\{[\s\S]*\}""").find(reply)?.value
+            if (reply.stopReason == "max_tokens") {
+                lastProblem = "The plan was too long to finish. Try again."
+                return@repeat
+            }
+            val json = Regex("""\{[\s\S]*\}""").find(reply.text)?.value
             val o = json?.let { runCatching { JSONObject(it) }.getOrNull() }
+                ?.let { if (count > SMALL_BATCH) expandRanges(it) else it }
             if (o != null) {
                 val checked = runCatching { validate(o, count, projects, folders, today) }
                 checked.onSuccess { return it }
@@ -223,6 +282,8 @@ object Refs {
             var n = 2
             while (key in usedFolders) { key = "$project/$folder-$n"; n++ }
             usedFolders += key
+            // Big batches: the app names files after the folder ("01-menu-layouts").
+            val folderName = slug(key.substringAfter('/').replace(DATE_PREFIX, ""), 40).ifBlank { "shot" }
             val fa = d.optJSONArray("files") ?: JSONArray()
             val cleanFiles = JSONArray()
             for (k in 0 until fa.length()) {
@@ -231,7 +292,7 @@ object Refs {
                 if (shot !in 1..count) throw PlanException("The plan mentioned a shot that doesn't exist. Try again.")
                 if (!seen.add(shot)) throw PlanException("The plan used a shot twice. Try again.")
                 var name = slug(f.optString("name"), 50).removePrefix(String.format(Locale.US, "%02d-", shot))
-                    .removePrefix("$shot-").ifBlank { "shot" }
+                    .removePrefix("$shot-").ifBlank { folderName }
                 name = String.format(Locale.US, "%02d-%s", shot, name)
                 val note = if (f.isNull("note")) null else f.optString("note").trim().takeIf { it.isNotEmpty() && it != "null" }
                 cleanFiles.put(JSONObject().put("shot", shot).put("name", name).put("note", note ?: JSONObject.NULL))

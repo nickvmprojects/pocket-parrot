@@ -104,8 +104,14 @@ object Translator {
         return chat(context, feature, system, messages, maxTokens, webSearch = false).text
     }
 
+    /** v0.10.2: like [call], but keeps the stop reason (e.g. "max_tokens" = the reply was cut off). */
+    internal fun callReply(context: Context, feature: String, system: String, user: String, maxTokens: Int): Reply {
+        val messages = JSONArray().put(JSONObject().put("role", "user").put("content", user))
+        return chat(context, feature, system, messages, maxTokens, webSearch = false)
+    }
+
     /** v0.9: a reply plus how many web searches it used. */
-    class Reply(val text: String, val searches: Int)
+    class Reply(val text: String, val searches: Int, val stopReason: String = "")
 
     /**
      * v0.9: multi-turn call ([messages] = user/assistant turns), optionally with Claude's web
@@ -222,7 +228,7 @@ object Translator {
             }
         }
         val out = sb.toString().trim()
-        if (out.isNotEmpty()) return Reply(out, searches)
+        if (out.isNotEmpty()) return Reply(out, searches, reply.optString("stop_reason"))
         val stop = reply.optString("stop_reason", "unknown")
         throw TranslationException("Claude returned no text (stop reason: $stop).")
     }
