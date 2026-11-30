@@ -156,15 +156,18 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
 
     private var companionCard: View? = null
     private var companionCardParams: WindowManager.LayoutParams? = null
+    /** v0.10.1: 0 = normal card width; > 0 = a slim column that many dp wide. */
+    private var companionCardWidthDp = 0
 
-    override fun showCompanionCard(content: View) {
+    override fun showCompanionCard(content: View, widthDp: Int) {
         if (closing || !running) return
+        companionCardWidthDp = widthDp
         hideCard() // the translator card and a companion card never show together
         val old = companionCard
         val p = companionCardParams ?: overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             flags = flags or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
         }.also { companionCardParams = it }
-        positionCard(p, content.height)
+        positionCard(p, content.height, companionCardWidthDp)
         if (old === content) {
             runCatching { wm.updateViewLayout(content, p) }
             return
@@ -178,7 +181,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     private fun followCompanionCard() {
         val v = companionCard ?: return
         val p = companionCardParams ?: return
-        positionCard(p, v.height)
+        positionCard(p, v.height, companionCardWidthDp)
         runCatching { wm.updateViewLayout(v, p) }
     }
 
@@ -1065,13 +1068,15 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         return sp
     }
 
-    private fun positionCard(cardParams: WindowManager.LayoutParams = this.cardParams, cardH: Int = 0) {
+    private fun positionCard(cardParams: WindowManager.LayoutParams = this.cardParams, cardH: Int = 0, widthDp: Int = 0) {
         val s = screen()
-        val cardW = min(s.width() - dp(24), dp(340))
+        val cardW = if (widthDp > 0) min(s.width() - dp(24), dp(widthDp)) else min(s.width() - dp(24), dp(340))
         cardParams.width = cardW
         val onRight = bubbleParams.x + bubbleSize / 2 > s.width() / 2
-        cardParams.x = if (onRight) s.width() - cardW - dp(8) else dp(8)
-        val below = bubbleParams.y + bubbleSize + maxOf(cardH, dp(200)) < s.height()
+        // A slim column sits centred under the bubble; a full card hugs the screen edge.
+        val slimX = (bubbleParams.x + bubbleSize / 2 - cardW / 2).coerceIn(dp(4), s.width() - cardW - dp(4))
+        cardParams.x = if (widthDp > 0) slimX else if (onRight) s.width() - cardW - dp(8) else dp(8)
+        val below = bubbleParams.y + bubbleSize + maxOf(cardH, if (widthDp > 0) dp(120) else dp(200)) < s.height()
         if (below) {
             cardParams.gravity = Gravity.TOP or Gravity.START
             cardParams.y = bubbleParams.y + bubbleSize + dp(6)

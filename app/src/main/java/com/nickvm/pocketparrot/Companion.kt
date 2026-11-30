@@ -75,9 +75,10 @@ interface CompanionHost {
     fun presentTranslation(source: String, french: String, language: String, endedEarly: Boolean, translationMs: Long)
     /**
      * Shows a companion-owned card under/above the bubble (its own overlay window). It stays
-     * until [dismissCompanionCard]; the companion controls its lifetime.
+     * until [dismissCompanionCard]; the companion controls its lifetime. v0.10.1: [widthDp] > 0
+     * makes it that narrow (the Screenshots capture column), on the bubble's side.
      */
-    fun showCompanionCard(content: android.view.View)
+    fun showCompanionCard(content: android.view.View, widthDp: Int = 0)
     /** Removes the companion card. If the bubble shows done/error, it goes back to idle. */
     fun dismissCompanionCard()
     fun haptic(confirm: Boolean)

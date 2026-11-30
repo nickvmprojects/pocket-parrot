@@ -72,6 +72,7 @@ object Refs {
             401 -> "GitHub token wrong or expired (401). Fix it in Pocket Parrot settings."
             403 -> "The GitHub token can't write to ${ShotsStore.repo(c)} (403). Give it Contents: read and write on that repo."
             404 -> "The GitHub token can't see ${ShotsStore.repo(c)} (404). Add that repo to the token's repository access."
+            409 -> "${ShotsStore.repo(c)} looks empty or busy on GitHub (409). Tap Retry uploads now; if it keeps happening, add any file (like a README) to that repo on GitHub."
             else -> "GitHub error ${r.code} ($what)."
         },
         r.code,
@@ -331,7 +332,9 @@ object Refs {
         if (b.optString("status") == ShotsStore.B_QUEUED) {
             val base = "${b.getString("project")}/${b.getString("folder")}"
             val at = Usage.epochToLocal(b.optLong("createdAt")).format(HM)
-            val (_, headSha) = head(c)
+            // v0.10.1: an empty repo (no commits) rejects blobs with 409, so make its first commit first.
+            var (branch, headSha) = head(c)
+            if (headSha == null) headSha = initRepo(c, branch)
             val existing = paths(c, headSha).toSet()
             val entries = LinkedHashMap<String, String?>()
             val files = b.getJSONArray("files")
@@ -348,7 +351,7 @@ object Refs {
             val oldReadme = if ("$base/README.md" in existing) fileText(c, "$base/README.md") else null
             val readme = if (oldReadme == null) batchReadme(b, at, heading = true) else oldReadme.trimEnd() + "\n" + batchReadme(b, at, heading = false)
             entries["$base/README.md"] = blob(c, readme.toByteArray(Charsets.UTF_8))
-            if (headSha != null && "README.md" !in existing) entries["README.md"] = blob(c, rootReadme(c).toByteArray(Charsets.UTF_8))
+            if ("README.md" !in existing) entries["README.md"] = blob(c, rootReadme(c).toByteArray(Charsets.UTF_8))
             val count = files.length()
             commit(c, "refs: $base ($count ${if (count == 1) "shot" else "shots"})", entries)
             ShotsStore.updateBatch(c, id) {

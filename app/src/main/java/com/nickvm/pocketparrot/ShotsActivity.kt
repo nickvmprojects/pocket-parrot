@@ -34,7 +34,10 @@ import kotlin.math.roundToInt
  *   Discard selected (two taps).
  * - Description (type or 🎤) → Plan filing (two taps) → Haiku's plan (text only) → Confirm (two
  *   taps, uploads) or Edit.
- * - Capture more → back to the bubble's capture card.
+ * - Scrap batch (N) (three taps; TalkBack: Scrap/Cancel dialog) discards every waiting shot and
+ *   clears the plan and description (v0.10.1).
+ * - The description box scrolls above the keyboard with its Speak / Plan filing row (v0.10.1).
+ * - Capture more → back to the bubble's capture column.
  * - Past batches: Remove (two taps) deletes the folder from the refs repo; 30+ days old are flagged.
  * Everything (queue, selections, description, plan) is kept on the phone: leaving loses nothing.
  */
@@ -48,6 +51,9 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
     private lateinit var queueHeader: TextView
     private lateinit var grid: LinearLayout
     private lateinit var discardSelected: Button
+    private lateinit var scrapButton: Button
+    private lateinit var scroll: ScrollView
+    private lateinit var descRow: LinearLayout
     private lateinit var description: EditText
     private lateinit var micButton: Button
     private lateinit var planButton: Button
@@ -66,10 +72,17 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(32))
         }
-        val scroll = ScrollView(this).apply { addView(col) }
+        scroll = ScrollView(this).apply { addView(col) }
+        var lastIme = 0
         scroll.setOnApplyWindowInsetsListener { v, insets ->
             val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
             v.setPadding(b.left, b.top, b.right, b.bottom)
+            // v0.10.1: when the keyboard opens or changes size, keep the description + its buttons in view.
+            val ime = insets.getInsets(WindowInsets.Type.ime()).bottom
+            if (ime != lastIme) {
+                lastIme = ime
+                if (ime > 0 && this::description.isInitialized && description.hasFocus()) revealDescription()
+            }
             insets
         }
         setContentView(scroll)
@@ -86,6 +99,9 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         discardSelected = button("Discard selected") {}
         twoTap(discardSelected, "Tap again to discard") { discardSelectedNow() }
         col.addView(discardSelected)
+        scrapButton = button("Scrap batch") {}
+        threeTap(scrapButton) { scrapNow() }
+        col.addView(scrapButton)
 
         col.addView(text("Where do they go?", 18f, bold = true).apply { setPadding(0, dp(16), 0, dp(6)) })
         col.addView(text("Say or type what they are and where they belong, e.g. \"1 and 2 are menu layouts for Pocketomon, 3 is a hair style for the art library, note on 3: the fringe\".", 12f))
@@ -102,8 +118,10 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
                 override fun afterTextChanged(s: Editable?) { ShotsStore.setDraft(this@ShotsActivity, s?.toString().orEmpty()) }
             })
         }
+        description.setOnFocusChangeListener { _, has -> if (has) revealDescription() }
         col.addView(description)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        descRow = row
         micButton = button("🎤 Speak") { toggleMic() }
         row.addView(micButton)
         planButton = button("Plan filing") {}
@@ -151,6 +169,7 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
     // ------------------------------------------------------------------ render
 
     private fun render() {
+        ShotsStore.promotePreviews(this) // v0.10 leftovers (Ok/Discard step is gone) join the queue
         val queue = ShotsStore.queue(this)
         // A plan made for other shots (some discarded or added since) can't be used.
         ShotsStore.plan(this)?.let { p ->
@@ -166,6 +185,8 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         val sel = queue.count { it.optBoolean("selected") }
         discardSelected.text = "Discard selected ($sel)"
         discardSelected.visibility = if (sel > 0) View.VISIBLE else View.GONE
+        if (scrapArmed == 0) scrapButton.text = "Scrap batch (${queue.size})"
+        scrapButton.visibility = if (queue.isNotEmpty()) View.VISIBLE else View.GONE
         planButton.isEnabled = queue.isNotEmpty() && !busy
         renderPlan(queue)
         renderBatches()
@@ -333,6 +354,29 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         render()
     }
 
+    /** Scrap batch: every waiting shot goes, with the plan and the description. Past batches stay. */
+    private fun scrapNow() {
+        val n = ShotsStore.scrapQueue(this)
+        description.setText("")
+        setStatus(if (n == 1) "Scrapped 1 shot." else "Scrapped $n shots.")
+        render()
+    }
+
+    /** Scrolls so the description box and its Speak / Plan filing row sit above the keyboard. */
+    private fun revealDescription() {
+        // After the resize settles (insets padding is applied first).
+        main.postDelayed({
+            if (isDestroyed) return@postDelayed
+            val visible = scroll.height - scroll.paddingTop - scroll.paddingBottom
+            if (visible <= 0) return@postDelayed
+            val top = description.top - dp(8)
+            val bottom = descRow.bottom + dp(12)
+            val target = if (bottom - top <= visible) bottom - visible else top
+            val y = target.coerceAtLeast(0)
+            if (scroll.scrollY < y || scroll.scrollY > top) scroll.smoothScrollTo(0, y)
+        }, 120)
+    }
+
     private fun toggleMic() {
         if (listening) {
             speech?.stop()
@@ -472,6 +516,41 @@ class ShotsActivity : Activity(), SpeechInput.Callback {
         armed = null
         main.removeCallbacks(disarm)
         b.text = armedLabel
+    }
+
+    // Scrap batch: three taps ("2 more taps…", "once more…"), resets after 3 s. TalkBack: a dialog.
+    private var scrapArmed = 0
+    private val scrapReset = Runnable { resetScrap() }
+
+    private fun resetScrap() {
+        scrapArmed = 0
+        main.removeCallbacks(scrapReset)
+        scrapButton.text = "Scrap batch (${ShotsStore.queue(this).size})"
+    }
+
+    private fun threeTap(b: Button, action: () -> Unit) {
+        b.setOnClickListener {
+            if (talkBackOn()) {
+                val n = ShotsStore.queue(this).size
+                AlertDialog.Builder(this)
+                    .setTitle("Scrap this batch?")
+                    .setMessage("Discards all $n waiting ${if (n == 1) "shot" else "shots"}, the plan and the description. Past batches stay.")
+                    .setPositiveButton("Scrap") { _, _ -> action() }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+                return@setOnClickListener
+            }
+            disarmNow()
+            main.removeCallbacks(scrapReset)
+            scrapArmed++
+            b.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            when (scrapArmed) {
+                1 -> b.text = "2 more taps…"
+                2 -> b.text = "once more…"
+                else -> { scrapArmed = 0; action(); return@setOnClickListener }
+            }
+            main.postDelayed(scrapReset, 3_000)
+        }
     }
 
     private fun talkBackOn() = getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == true

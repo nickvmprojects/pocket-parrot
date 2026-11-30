@@ -1,36 +1,32 @@
 package com.nickvm.pocketparrot
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
-import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.view.WindowManager
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 /**
- * v0.10: the Screenshots companion (hatless kid, chestnut hair, boxy camera on a neck strap).
+ * The Screenshots companion (hatless kid, chestnut hair, boxy camera on a neck strap).
  * Captures screenshots as references for other projects and art, then files each batch from a
  * short description on its review page ([ShotsActivity]).
  *
- * On the bubble: tap → card with Capture (and Review (N) if shots wait). Capture hides every
- * overlay, takes the screenshot ([CaptureService]) and shows a preview with Ok / Discard (two taps
- * each). After Ok: Done (opens the review page) or More (the card hides; only a small floating
- * camera button stays for the next captures). While any of this is up the bubble is locked (no
- * listening, no fan); 7 taps still close, and nothing kept is lost.
- * Spec: HANDOFF_v0.10-screenshot-companion.md. Art: ART_screenshots-frames_v0.1.md.
+ * v0.10.1 fast capture: tap him → a slim column under the bubble with **📷 Capture** (one tap)
+ * and **Done** (two taps → review page). Each Capture hides every overlay, saves one shot straight
+ * to the queue (no preview), buzzes and bumps the count on the button ("📷 3"). One shot per
+ * second: the button dims, and a tap during that second fires as soon as it's allowed (at most
+ * one waits). The bubble is locked while the column is up; ✕ or 7 taps close it, nothing is lost.
+ * If capture isn't turned on yet, a SETUP card shows instead.
+ * Spec: HANDOFF_v0.10.md (next build). Art: ART_screenshots-frames_v0.1.md.
  */
 object ScreenshotsCompanion : CompanionModule {
     override val id = "screenshots"
@@ -52,24 +48,25 @@ object ScreenshotsCompanion : CompanionModule {
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "shots-io") }
     private const val HIDE_SETTLE_MS = 120L
+    private const val GAP_MS = 1_000L
+    private const val COLUMN_DP = 112
 
-    private enum class Mode { MENU, PREVIEW, NEXT, SETUP }
-
-    private class Card(val shell: CardKit.Shell, val twoTap: CardKit.TwoTap, val mode: Mode) {
-        lateinit var status: TextView
+    /** The capture column (or the setup card) on screen. */
+    private class Panel(val root: View, val setup: Boolean, val twoTap: CardKit.TwoTap) {
+        var capture: TextView? = null
+        var status: TextView? = null
     }
 
-    private var card: Card? = null
-    private var floating: View? = null
-    private var floatingParams: WindowManager.LayoutParams? = null
+    private var panel: Panel? = null
     private var capturing = false
-    /** The shot shown in the preview (status PREVIEW). */
-    private var previewId: String? = null
-    /** Set by the review page's "Capture more": open the card next time the bubble is idle with him. */
-    @Volatile private var openCardWhenIdle = false
+    /** A Capture tap that arrived during the 1 s gap (or mid-capture): fires when allowed. */
+    private var pending = false
+    private var lastShotAt = 0L
+    /** Set by the review page's "Capture more": open the column next time the bubble is idle with him. */
+    @Volatile private var openWhenIdle = false
     private var lastHost: CompanionHost? = null
 
-    private fun sessionUp() = card != null || floating != null || capturing
+    private fun sessionUp() = panel != null || capturing
 
     override fun onSpeech(host: CompanionHost, text: String, endedEarly: Boolean) {
         host.setBubbleState(BubbleState.IDLE) // not reached: onTapInstead handles the tap
@@ -78,9 +75,8 @@ object ScreenshotsCompanion : CompanionModule {
     override fun onTapInstead(host: CompanionHost): Boolean {
         lastHost = host
         if (sessionUp()) return true
-        // A preview left open when the app was closed: keep it in the queue (nothing is lost).
-        if (previewId == null) ShotsStore.previews(host.context).forEach { ShotsStore.setStatus(host.context, it.getString("id"), ShotsStore.QUEUED) }
-        openCard(host, Mode.MENU)
+        runCatching { ShotsStore.promotePreviews(host.context) } // small file; v0.10 leftovers join the queue
+        open(host)
         return true
     }
 
@@ -89,234 +85,229 @@ object ScreenshotsCompanion : CompanionModule {
     override fun onBlocked(host: CompanionHost) {
         lastHost = host
         host.haptic(confirm = false)
-        if (capturing) return
-        if (floating != null && card == null) {
-            // In "More" mode a bubble tap brings back Done / More.
-            hideFloating()
-            openCard(host, if (previewId != null) Mode.PREVIEW else Mode.NEXT)
-            return
-        }
-        card?.let {
-            setStatus(it, "Use the card first, or ✕ to close it", CardKit.AMBER)
-            it.shell.frame.announceForAccessibility("Use the card first, or close it")
-        }
+        val p = panel ?: return
+        if (!p.setup) setStatus(p, "Done or ✕ first", CardKit.AMBER)
+        p.root.announceForAccessibility("Use Capture or Done first, or close")
     }
 
     override fun onIdle(host: CompanionHost) {
         lastHost = host
-        if (openCardWhenIdle && !sessionUp()) {
-            openCardWhenIdle = false
-            openCard(host, Mode.MENU)
+        if (openWhenIdle && !sessionUp()) {
+            openWhenIdle = false
+            open(host)
         }
     }
 
     override fun onInterrupt(host: CompanionHost) {
-        // A shot still in preview is kept (it waits on the review page); nothing is lost.
-        previewId?.let { id -> io.execute { runCatching { ShotsStore.setStatus(host.context, id, ShotsStore.QUEUED) } } }
-        previewId = null
-        hideFloating()
-        closeCard(host, dismiss = true)
+        pending = false
+        close(host)
     }
 
     override fun badge(c: Context): Int = ShotsStore.queuedFast(c)
 
-    /** Review page → "Capture more": show the capture card on the bubble. */
+    /** Review page → "Capture more": show the capture column on the bubble. */
     fun requestCaptureCard(c: Context) {
         val host = lastHost
         if (BubbleService.running && host != null && host.isAlive() && Crew.active(c).id == id) {
-            if (!sessionUp()) openCard(host, Mode.MENU)
+            if (!sessionUp()) open(host)
             return
         }
-        openCardWhenIdle = true
+        openWhenIdle = true
         if (Crew.active(c).id != id) Prefs.setActiveCompanion(c, id) // the bubble swaps to him, then calls onIdle
         if (!BubbleService.running) {
             c.startForegroundService(Intent(c, BubbleService::class.java))
         }
     }
 
-    // ------------------------------------------------------------------ card
+    // ------------------------------------------------------------------ column / setup card
 
-    private fun openCard(host: CompanionHost, mode: Mode) {
+    private fun open(host: CompanionHost) {
+        if (!CaptureService.enabled(host.context)) showSetup(host) else showColumn(host)
+    }
+
+    private fun showColumn(host: CompanionHost) {
         val c = host.context
-        closeCard(host, dismiss = false)
-        if (mode != Mode.SETUP && !CaptureService.enabled(c)) return openCard(host, Mode.SETUP)
-        val closeAction: (() -> Unit)? = if (mode == Mode.PREVIEW) null else ({ endSession(host) })
-        val jc = Card(CardKit.shell(c, onClose = closeAction), CardKit.TwoTap(c) { host.haptic(false) }, mode)
-        card = jc
-        val col = jc.shell.col
-        val title = CardKit.text(c, 16f, CardKit.WHITE, bold = true)
-        col.addView(title)
-        jc.status = CardKit.text(c, 12f, CardKit.DIM).apply {
+        close(host, dismiss = false)
+        val col = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(CardKit.dp(c, 6), CardKit.dp(c, 2), CardKit.dp(c, 6), CardKit.dp(c, 8))
+            background = GradientDrawable().apply {
+                cornerRadius = CardKit.dp(c, 16).toFloat()
+                setColor(0xEE202124.toInt())
+            }
+        }
+        val p = Panel(col, setup = false, twoTap = CardKit.TwoTap(c) { host.haptic(false) })
+        panel = p
+        col.addView(TextView(c).apply {
+            text = "✕"
+            contentDescription = "Close"
+            setTextColor(0xFFE8EAED.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { endSession(host) }
+        }, LinearLayout.LayoutParams(CardKit.dp(c, 48), CardKit.dp(c, 40)).apply { gravity = Gravity.END })
+        val full = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        val cap = CardKit.pill(c, "", "Capture the screen", primary = true)
+        cap.setOnClickListener { onCaptureTap(host) }
+        col.addView(cap, LinearLayout.LayoutParams(full))
+        p.capture = cap
+        val done = CardKit.pill(c, "Done", "Done: review the screenshots", primary = false)
+        p.twoTap.bind(done, { panel === p && !capturing }) { openReview(host) }
+        col.addView(done, LinearLayout.LayoutParams(full).apply { topMargin = CardKit.dp(c, 8) })
+        p.status = CardKit.text(c, 11f, CardKit.DIM).apply {
+            gravity = Gravity.CENTER
             setPadding(0, CardKit.dp(c, 6), 0, 0)
             visibility = View.GONE
         }
-        val buttons = CardKit.row(c).apply { setPadding(0, CardKit.dp(c, 8), 0, 0) }
-        val waiting = ShotsStore.queuedFast(c)
-        when (mode) {
-            Mode.MENU -> {
-                title.text = "Screenshots"
-                col.addView(CardKit.text(c, 13f, CardKit.SOFT).apply {
-                    text = "Tap Capture to grab what's on screen. The bubble and this card hide for the shot."
-                    setPadding(0, CardKit.dp(c, 4), 0, 0)
-                })
-                val cap = CardKit.pill(c, "📷 Capture", "Capture the screen", primary = true)
-                cap.setOnClickListener { capture(host) }
-                buttons.addView(CardKit.spaced(cap, c))
-                if (waiting > 0) {
-                    val rev = CardKit.pill(c, "Review ($waiting)", "Review $waiting waiting screenshots", primary = false)
-                    rev.setOnClickListener { openReview(host) }
-                    buttons.addView(rev)
-                }
-            }
-            Mode.PREVIEW -> {
-                title.text = "Keep this one?"
-                val shot = previewId?.let { pid -> ShotsStore.previews(c).firstOrNull { it.optString("id") == pid } }
-                val img = ImageView(c).apply {
-                    adjustViewBounds = true
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    contentDescription = "Screenshot preview"
-                    setPadding(0, CardKit.dp(c, 6), 0, 0)
-                }
-                col.addView(img, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, CardKit.dp(c, 200)))
-                if (shot != null) io.execute {
-                    val bmp = ShotsStore.thumbnail(c, shot, 720)
-                    main.post { if (card === jc) img.setImageBitmap(bmp) }
-                }
-                val ok = CardKit.pill(c, "Ok", "Keep this screenshot", primary = true)
-                jc.twoTap.bind(ok, { card === jc }) { keep(host) }
-                buttons.addView(CardKit.spaced(ok, c))
-                val discard = CardKit.pill(c, "Discard", "Discard this screenshot", primary = false)
-                jc.twoTap.bind(discard, { card === jc }) { discardPreview(host) }
-                buttons.addView(discard)
-                setStatus(jc, if (CardKit.talkBackOn(c)) "" else "Tap Ok or Discard twice.")
-            }
-            Mode.NEXT -> {
-                title.text = "Saved ✓ · $waiting waiting"
-                col.addView(CardKit.text(c, 13f, CardKit.SOFT).apply {
-                    text = "Done opens the review page. More hides this card and leaves a small camera button for the next shots."
-                    setPadding(0, CardKit.dp(c, 4), 0, 0)
-                })
-                val done = CardKit.pill(c, "Done", "Done: review the screenshots", primary = true)
-                jc.twoTap.bind(done, { card === jc }) { openReview(host) }
-                buttons.addView(CardKit.spaced(done, c))
-                val more = CardKit.pill(c, "More", "Capture more screenshots", primary = false)
-                jc.twoTap.bind(more, { card === jc }) { moreMode(host) }
-                buttons.addView(more)
-            }
-            Mode.SETUP -> {
-                title.text = "Turn on screenshot capture"
-                col.addView(CardKit.text(c, 13f, CardKit.SOFT).apply {
-                    text = "Settings → Accessibility → Pocket Parrot screenshot capture → On. " +
-                        "If the switch is greyed out: App info → ⋮ → Allow restricted settings, then try again."
-                    setPadding(0, CardKit.dp(c, 4), 0, 0)
-                })
-                val open = CardKit.pill(c, "Open Accessibility", "Open Accessibility settings", primary = true)
-                open.setOnClickListener {
-                    endSession(host)
-                    runCatching {
-                        c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    }
-                }
-                buttons.addView(open)
+        col.addView(p.status)
+        refreshCapture(p, c)
+        host.setBubbleState(BubbleState.IDLE)
+        host.showCompanionCard(col, COLUMN_DP)
+        col.announceForAccessibility("Capture column. Capture takes a screenshot; Done opens the review page.")
+    }
+
+    private fun showSetup(host: CompanionHost) {
+        val c = host.context
+        close(host, dismiss = false)
+        val shell = CardKit.shell(c, onClose = { endSession(host) })
+        val p = Panel(shell.frame, setup = true, twoTap = CardKit.TwoTap(c) { host.haptic(false) })
+        panel = p
+        val col = shell.col
+        col.addView(CardKit.text(c, 16f, CardKit.WHITE, bold = true).apply { text = "Turn on screenshot capture" })
+        col.addView(CardKit.text(c, 13f, CardKit.SOFT).apply {
+            text = "Settings → Accessibility → Pocket Parrot screenshot capture → On. " +
+                "If the switch is greyed out: App info → ⋮ → Allow restricted settings, then try again."
+            setPadding(0, CardKit.dp(c, 4), 0, 0)
+        })
+        val open = CardKit.pill(c, "Open Accessibility", "Open Accessibility settings", primary = true)
+        open.setOnClickListener {
+            endSession(host)
+            runCatching {
+                c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
-        col.addView(jc.status)
-        col.addView(buttons)
-        host.setBubbleState(if (mode == Mode.PREVIEW || mode == Mode.NEXT) BubbleState.DONE else BubbleState.IDLE)
-        host.showCompanionCard(jc.shell.frame)
-        jc.shell.frame.announceForAccessibility(title.text)
+        col.addView(CardKit.row(c).apply { setPadding(0, CardKit.dp(c, 8), 0, 0); addView(open) })
+        host.setBubbleState(BubbleState.IDLE)
+        host.showCompanionCard(shell.frame)
+        shell.frame.announceForAccessibility("Turn on screenshot capture")
     }
 
-    private fun setStatus(jc: Card, s: String, color: Int = CardKit.DIM) {
-        jc.status.text = s
-        jc.status.setTextColor(color)
-        jc.status.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
+    /** "📷 Capture" with nothing waiting, else "📷 N"; dimmed during the 1 s gap. */
+    private fun refreshCapture(p: Panel, c: Context) {
+        val btn = p.capture ?: return
+        val n = ShotsStore.queuedFast(c)
+        btn.text = if (n > 0) "📷 $n" else "📷 Capture"
+        btn.contentDescription = if (n > 0) "Capture the screen. $n waiting" else "Capture the screen"
+        val cooling = capturing || SystemClock.elapsedRealtime() - lastShotAt < GAP_MS
+        btn.alpha = if (cooling) 0.45f else 1f
     }
 
-    private fun closeCard(host: CompanionHost, dismiss: Boolean) {
-        val jc = card ?: return
-        card = null
-        jc.twoTap.disarm()
+    private fun setStatus(p: Panel, s: String, color: Int = CardKit.DIM) {
+        val t = p.status ?: return
+        t.text = s
+        t.setTextColor(color)
+        t.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun close(host: CompanionHost, dismiss: Boolean = true) {
+        val p = panel ?: return
+        panel = null
+        p.twoTap.disarm()
         if (dismiss) host.dismissCompanionCard()
     }
 
-    /** Close everything (✕): the bubble is free again. A preview can't be open here (no ✕ on it). */
+    /** ✕: the bubble is free again. Shots already taken stay in the queue. */
     private fun endSession(host: CompanionHost) {
-        hideFloating()
-        closeCard(host, dismiss = true)
+        pending = false
+        close(host)
         host.setBubbleState(BubbleState.IDLE)
     }
 
     // ------------------------------------------------------------------ capture
+
+    private fun onCaptureTap(host: CompanionHost) {
+        val p = panel ?: return
+        if (p.setup) return
+        val wait = lastShotAt + GAP_MS - SystemClock.elapsedRealtime()
+        if (capturing || wait > 0) {
+            // At most one tap waits; it fires when the gap is over (or right after the current shot).
+            if (!pending) {
+                pending = true
+                if (!capturing) main.postDelayed({ firePending(host) }, wait)
+            }
+            return
+        }
+        capture(host)
+    }
+
+    private fun firePending(host: CompanionHost) {
+        if (!pending) return
+        if (panel == null || !host.isAlive()) { pending = false; return }
+        if (capturing) return // fires again when this shot finishes
+        val wait = lastShotAt + GAP_MS - SystemClock.elapsedRealtime()
+        if (wait > 0) { main.postDelayed({ firePending(host) }, wait); return }
+        pending = false
+        capture(host)
+    }
 
     private fun capture(host: CompanionHost) {
         if (capturing || !host.isAlive()) return
         val c = host.context
         val svc = CaptureService.instance
         if (svc == null) {
-            openCard(host, Mode.SETUP)
+            pending = false
+            showSetup(host)
             return
         }
         capturing = true
-        val jc = card
+        lastShotAt = SystemClock.elapsedRealtime()
+        panel?.let { setStatus(it, ""); refreshCapture(it, c) }
         host.setOverlaysHidden(true)
-        floating?.visibility = View.INVISIBLE
         // Give the hidden windows ~2 frames to clear before the screenshot.
         main.postDelayed({
             svc.capture { result ->
                 host.setOverlaysHidden(false)
-                floating?.visibility = View.VISIBLE
                 result.onSuccess { bmp ->
-                    host.haptic(confirm = false)
+                    host.haptic(confirm = true)
                     io.execute {
                         val saved = runCatching { ShotsStore.addCapture(c, bmp) }
                         bmp.recycle()
                         main.post {
                             capturing = false
                             if (!host.isAlive()) return@post
-                            saved.onSuccess { shot ->
-                                previewId = shot.getString("id")
-                                hideFloating()
-                                openCard(host, Mode.PREVIEW)
-                            }.onFailure { e -> captureFailed(host, jc, "Couldn't save the screenshot (${e.javaClass.simpleName}).") }
+                            saved.onSuccess { afterShot(host) }
+                                .onFailure { e -> captureFailed(host, "Couldn't save it (${e.javaClass.simpleName}).") }
                         }
                     }
                 }.onFailure { e ->
                     capturing = false
-                    captureFailed(host, jc, e.message ?: "Couldn't take the screenshot.")
+                    captureFailed(host, e.message ?: "Couldn't take the screenshot.")
                 }
             }
         }, HIDE_SETTLE_MS)
     }
 
-    private fun captureFailed(host: CompanionHost, jc: Card?, message: String) {
+    private fun afterShot(host: CompanionHost) {
+        val c = host.context
+        val p = panel ?: return
+        refreshCapture(p, c)
+        p.capture?.announceForAccessibility("Saved. ${ShotsStore.queuedFast(c)} waiting")
+        // Un-dim when the gap is over, and fire a waiting tap.
+        val wait = (lastShotAt + GAP_MS - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+        main.postDelayed({ panel?.let { refreshCapture(it, c) } }, wait + 10)
+        if (pending) main.postDelayed({ firePending(host) }, wait)
+    }
+
+    private fun captureFailed(host: CompanionHost, message: String) {
+        pending = false
         if (!host.isAlive()) return
-        if (floating != null) hideFloating()
-        val cur = card
-        if (cur == null || cur !== jc) openCard(host, Mode.MENU)
-        card?.let { setStatus(it, message, CardKit.RED) }
+        val p = panel ?: return
+        refreshCapture(p, host.context)
+        setStatus(p, message, CardKit.RED)
         host.setBubbleState(BubbleState.ERROR)
-    }
-
-    private fun keep(host: CompanionHost) {
-        val c = host.context
-        val id = previewId ?: return
-        previewId = null
-        host.haptic(confirm = true)
-        io.execute {
-            ShotsStore.setStatus(c, id, ShotsStore.QUEUED)
-            main.post { if (host.isAlive()) openCard(host, Mode.NEXT) }
-        }
-    }
-
-    private fun discardPreview(host: CompanionHost) {
-        val c = host.context
-        val id = previewId ?: return
-        previewId = null
-        io.execute {
-            ShotsStore.setStatus(c, id, ShotsStore.DISCARDED)
-            main.post { if (host.isAlive()) openCard(host, Mode.MENU) }
-        }
     }
 
     private fun openReview(host: CompanionHost) {
@@ -325,75 +316,6 @@ object ScreenshotsCompanion : CompanionModule {
         c.startActivity(
             Intent(c, ShotsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         )
-    }
-
-    // ------------------------------------------------------------------ "More": floating camera button
-
-    private fun moreMode(host: CompanionHost) {
-        closeCard(host, dismiss = true)
-        host.setBubbleState(BubbleState.IDLE)
-        showFloating(host)
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun showFloating(host: CompanionHost) {
-        val c = host.context
-        hideFloating()
-        val wm = c.getSystemService(WindowManager::class.java) ?: return
-        val size = CardKit.dp(c, 56)
-        val v = TextView(c).apply {
-            text = "📷"
-            contentDescription = "Capture the screen"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0xEE202124.toInt())
-                setStroke(CardKit.dp(c, 2), CardKit.GREEN)
-            }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { capture(host) }
-        }
-        val screen = wm.currentWindowMetrics.bounds
-        val p = WindowManager.LayoutParams(
-            size, size, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            val right = Prefs.bubbleRight(c)
-            x = if (right) screen.width() - size - CardKit.dp(c, 12) else CardKit.dp(c, 12)
-            val by = Prefs.bubbleY(c).let { if (it < 0) screen.height() / 3 else it }
-            y = (by + CardKit.dp(c, 110)).coerceIn(0, screen.height() - size - CardKit.dp(c, 64))
-        }
-        // Drag to move; a short touch is a tap (Capture).
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
-        v.setOnTouchListener { view, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = p.x; startY = p.y; moved = false }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - downX; val dy = ev.rawY - downY
-                    if (moved || abs(dx) > CardKit.dp(c, 8) || abs(dy) > CardKit.dp(c, 8)) {
-                        moved = true
-                        p.x = (startX + dx).toInt().coerceIn(0, screen.width() - size)
-                        p.y = (startY + dy).toInt().coerceIn(0, screen.height() - size)
-                        runCatching { wm.updateViewLayout(view, p) }
-                    }
-                }
-                MotionEvent.ACTION_UP -> if (!moved) view.performClick()
-            }
-            true
-        }
-        runCatching { wm.addView(v, p); floating = v; floatingParams = p }
-        v.announceForAccessibility("Camera button. Tap it to capture. Tap the bubble when you're done.")
-    }
-
-    private fun hideFloating() {
-        val v = floating ?: return
-        floating = null
-        floatingParams = null
-        runCatching { v.context.getSystemService(WindowManager::class.java)?.removeView(v) }
     }
 
     /** For the review page: the shot list as JSON objects (main thread safe: small files). */

@@ -18,7 +18,7 @@ import java.util.UUID
  * Images: files/shots/<id>.jpg (JPEG 90), deleted 7 days after their batch is pushed.
  */
 object ShotsStore {
-    const val PREVIEW = "PREVIEW"     // just captured, waiting for Ok / Discard
+    const val PREVIEW = "PREVIEW"     // v0.10 only (Ok / Discard step); promoted to QUEUED since v0.10.1
     const val QUEUED = "QUEUED"       // kept, waiting on the review page
     const val FILED = "FILED"         // in a batch
     const val DISCARDED = "DISCARDED"
@@ -70,13 +70,13 @@ object ShotsStore {
         queuedCount = items.count { it.optString("status") == QUEUED }
     }
 
-    /** Saves a captured screenshot as PREVIEW (call off the main thread: JPEG encoding). */
-    fun addCapture(c: Context, bmp: Bitmap): JSONObject {
+    /** Saves a captured screenshot, straight to the queue since v0.10.1 (call off the main thread: JPEG encoding). */
+    fun addCapture(c: Context, bmp: Bitmap, status: String = QUEUED): JSONObject {
         val id = UUID.randomUUID().toString()
         val f = File(dir(c), "$id.jpg")
         FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         val now = System.currentTimeMillis()
-        val o = JSONObject().put("id", id).put("createdAt", now).put("status", PREVIEW)
+        val o = JSONObject().put("id", id).put("createdAt", now).put("status", status)
             .put("selected", false).put("w", bmp.width).put("h", bmp.height).put("updatedAt", now)
         shots.edit(c) { it += o; count(it) }
         return o
@@ -90,8 +90,30 @@ object ShotsStore {
         count(items)
     }
 
-    /** Shots still waiting for Ok/Discard (the bubble closed while the preview was up). */
-    fun previews(c: Context): List<JSONObject> = shots.all(c).filter { it.optString("status") == PREVIEW }
+    /** v0.10.1: the preview step is gone; shots left in PREVIEW by v0.10 join the queue. */
+    fun promotePreviews(c: Context) {
+        if (shots.all(c).none { it.optString("status") == PREVIEW }) return
+        shots.edit(c) { items ->
+            items.filter { it.optString("status") == PREVIEW }.forEach { it.put("status", QUEUED).put("updatedAt", System.currentTimeMillis()) }
+            count(items)
+        }
+    }
+
+    /** Scrap (N): discards every waiting shot and clears the plan and the description. Past batches untouched. */
+    fun scrapQueue(c: Context): Int {
+        val n = shots.edit(c) { items ->
+            val waiting = items.filter { it.optString("status") == QUEUED }
+            waiting.forEach {
+                it.put("status", DISCARDED).put("selected", false).put("updatedAt", System.currentTimeMillis())
+                runCatching { file(c, it).delete() }
+            }
+            count(items)
+            waiting.size
+        }
+        setPlan(c, null)
+        setDraft(c, "")
+        return n
+    }
 
     /** The review queue, numbered 1…N in capture order. */
     fun queue(c: Context): List<JSONObject> =
