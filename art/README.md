@@ -11,6 +11,11 @@ Everything needed to rebuild and edit the bubble characters, without the chat th
 | `notetaker.py` | Claude note taker frames (see project doc `ART_claude-note-taker-frames_v0.1.md`). |
 | `reviewer.py` | Idea reviewer frames (see `ART_idea-reviewer-frames_v0.1.md`). |
 | `crew_v09.py` | v0.9: Journal companion **Sage** (`bubble_jnl_*`) and Quick questions **Big "?"** (`bubble_qa_*`). `python3 crew_v09.py base out` (see `ART_crew-v0.9_v0.1.md`). |
+| `hatless.py` | Parts library step 1 (approved 2026-11-29): the kid with **no tuque** (new crown of hair), the **tuque alone**, and `cuff_hair` (the hair strip under the cuff: a **hair** layer, recoloured with the hair). `dress()` rebuilds a frame from them and applies a hair recolour to both hair layers. `python3 hatless.py base layers out` (needs scipy; see `ART_hatless-base_v0.1.md`). |
+
+**Rule for hats and accessories:** a hat layer holds only the hat. Hair drawn around it (strands under a cuff, locks over a band) goes in a separate hair layer, so a hair colour change never leaves old-colour strands behind.
+
+**Known label issue (layers v0.1):** the chin outline and some face creases (error_01) are labelled `hair`. `hatless.py` relabels them (`jaw_line`, `face_lines`) in its own labels; fold that into `layers.py` later.
 
 App frames are the 512 px outputs downscaled (Lanczos) to 264×264 as `app/src/main/res/drawable-nodpi/bubble_<id>_<frame>.png`.
 
