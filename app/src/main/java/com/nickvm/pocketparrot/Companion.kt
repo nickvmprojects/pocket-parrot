@@ -92,6 +92,13 @@ interface CompanionHost {
     fun isIdleWith(c: CompanionModule): Boolean
     /** v0.10: hide (or show again) the bubble and every card, e.g. while a screenshot is taken. */
     fun setOverlaysHidden(hidden: Boolean)
+    /**
+     * v0.11: speak French for a companion (the instructor's examiner and listening clips). [france]
+     * picks a France French voice; [rate] 1 = normal. [done] runs once on the main thread with
+     * null, or an error message. The bubble shows its speaking face meanwhile; tapping it stops.
+     */
+    fun speakFrench(text: String, france: Boolean, rate: Float, done: (String?) -> Unit)
+    fun stopSpeaking()
 }
 
 /** Translator: speech in [inputLanguage] -> spoken Canadian French. */
@@ -150,7 +157,7 @@ object Crew {
     val members: List<CompanionModule> =
         listOf(
             TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion, ReviewerCompanion,
-            JournalCompanion, QuestionsCompanion, ScreenshotsCompanion,
+            JournalCompanion, QuestionsCompanion, ScreenshotsCompanion, InstructorCompanion,
         )
 
     fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()

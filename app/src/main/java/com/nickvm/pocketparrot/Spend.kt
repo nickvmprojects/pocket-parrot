@@ -16,7 +16,7 @@ import java.util.Locale
 object Spend {
     const val DEFAULT_PRICE_IN = 0.10   // $ per million input tokens (Claude Haiku 5.5, prompts ≤100K)
     const val DEFAULT_PRICE_OUT = 0.50  // $ per million output tokens
-    const val DEFAULT_BUDGET = 1.00
+    const val DEFAULT_BUDGET = 5.00 // v0.11: raised from $1 for the French instructor
     const val DEFAULT_PRICE_SEARCH = 0.01 // $ per web search (v0.9: Quick questions "Look it up")
     const val BUDGET_REACHED = "Monthly budget reached. Claude features pause until the 1st (see Settings)."
 
@@ -59,7 +59,17 @@ object Spend {
 
     fun priceIn(c: Context) = num(c, "price_in", DEFAULT_PRICE_IN)
     fun priceOut(c: Context) = num(c, "price_out", DEFAULT_PRICE_OUT)
-    fun budget(c: Context) = num(c, "budget", DEFAULT_BUDGET)
+    fun budget(c: Context): Double {
+        // v0.11: a budget still at the old $1 default goes up to $5 once (Nicholas, 2026-12-02).
+        val p = sp(c)
+        if (!p.getBoolean("budget_v11", false)) {
+            val old = p.getString("budget", null)?.toDoubleOrNull()
+            p.edit().putBoolean("budget_v11", true).apply {
+                if (old != null && old == 1.0) putString("budget", "5.00")
+            }.apply()
+        }
+        return num(c, "budget", DEFAULT_BUDGET)
+    }
     fun priceSearch(c: Context) = num(c, "price_search", DEFAULT_PRICE_SEARCH)
     fun setPriceSearch(c: Context, v: String) = sp(c).edit().putString("price_search", v.trim()).apply()
     fun setPriceIn(c: Context, v: String) = sp(c).edit().putString("price_in", v.trim()).apply()

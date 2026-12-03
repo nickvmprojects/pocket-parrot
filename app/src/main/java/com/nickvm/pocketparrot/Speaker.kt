@@ -102,6 +102,33 @@ class Speaker(context: Context, private val listener: Listener) {
         }
     }
 
+    /**
+     * v0.11: the French instructor's listening drills use a France French voice (the TCF's recordings
+     * are closer to standard European French); everything else stays Canadian. Falls back to fr-CA
+     * if no fr-FR voice is installed.
+     */
+    private var voiceFrance = false
+
+    private fun useVoice(france: Boolean) {
+        if (france == voiceFrance) return
+        val locale = if (france) Locale.FRANCE else Locale.CANADA_FRENCH
+        val r = tts.setLanguage(locale)
+        if (france && (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)) {
+            tts.setLanguage(Locale.CANADA_FRENCH)
+            return
+        }
+        voiceFrance = france
+        runCatching {
+            tts.voices
+                ?.filter {
+                    it.locale == locale && !it.isNetworkConnectionRequired &&
+                        !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+                }
+                ?.maxByOrNull { it.quality }
+                ?.let { tts.setVoice(it) }
+        }
+    }
+
     private fun failInit(message: String) {
         initError = message
         if (pending != null) {
@@ -112,12 +139,14 @@ class Speaker(context: Context, private val listener: Listener) {
     }
 
     /** Returns an error message, or null if speech is on its way (or queued until TTS is ready). */
-    fun speak(text: String): String? {
+    fun speak(text: String, france: Boolean = false, rate: Float = 1f): String? {
         initError?.let { return it }
         if (!ready) {
             pending = text
             return null
         }
+        useVoice(france)
+        tts.setSpeechRate(rate)
         stopPlayback()
         val granted = audioManager.requestAudioFocus(focusRequest)
         if (granted == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {

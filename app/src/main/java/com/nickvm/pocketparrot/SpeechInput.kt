@@ -45,7 +45,11 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     /** Engines to try, in order, for an input language ("en" or "pt"). */
     private fun enginesFor(lang: String): List<Engine> {
-        val tags = if (lang == "pt") listOf("pt-BR") else listOf("en-CA", "en-US")
+        val tags = when (lang) {
+            "pt" -> listOf("pt-BR")
+            "fr" -> listOf("fr-CA", "fr-FR") // v0.11: the French instructor (he answers in French)
+            else -> listOf("en-CA", "en-US")
+        }
         return listOfNotNull(
             if (onDeviceAvailable) Engine(true, tags[0], true, "on-device ${tags[0]}") else null,
         ) + tags.map { Engine(false, it, false, "Google $it") }
@@ -68,7 +72,7 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     val engineName: String get() = engine.label
 
-    /** Start listening in [language] ("en" or "pt"). */
+    /** Start listening in [language] ("en", "pt" or "fr"). */
     fun start(language: String) {
         cancel()
         lang = language

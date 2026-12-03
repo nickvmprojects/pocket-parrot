@@ -119,7 +119,7 @@ object Translator {
      */
     internal fun chat(
         context: Context, feature: String, system: String, messages: JSONArray, maxTokens: Int,
-        webSearch: Boolean, maxSearches: Int = 2,
+        webSearch: Boolean, maxSearches: Int = 2, timeoutMs: Int = 0,
     ): Reply {
         val apiKey = Prefs.apiKey(context)
         if (apiKey.isBlank()) throw TranslationException("No API key. Open Pocket Parrot and paste it.")
@@ -131,7 +131,7 @@ object Translator {
         var thinkingOff = true
         repeat(3) {
             try {
-                return request(context, apiKey, feature, system, messages, maxTokens, temperature, thinkingOff, webSearch, maxSearches)
+                return request(context, apiKey, feature, system, messages, maxTokens, temperature, thinkingOff, webSearch, maxSearches, timeoutMs)
             } catch (e: SettingRejected) {
                 when (e.setting) {
                     "temperature" -> temperature = false
@@ -146,7 +146,7 @@ object Translator {
 
     private fun request(
         context: Context, apiKey: String, feature: String, system: String, messages: JSONArray, maxTokens: Int,
-        withTemperature: Boolean, thinkingOff: Boolean, webSearch: Boolean, maxSearches: Int,
+        withTemperature: Boolean, thinkingOff: Boolean, webSearch: Boolean, maxSearches: Int, timeoutMs: Int,
     ): Reply {
         val json = JSONObject()
             .put("model", MODEL)
@@ -160,7 +160,7 @@ object Translator {
                 JSONObject().put("type", "web_search_20250305").put("name", "web_search").put("max_uses", maxSearches)
             ))
         }
-        val timeout = if (webSearch) SEARCH_TIMEOUT_MS else TIMEOUT_MS
+        val timeout = if (timeoutMs > 0) timeoutMs else if (webSearch) SEARCH_TIMEOUT_MS else TIMEOUT_MS
         val body = json.toString()
 
         val conn = URL(ENDPOINT).openConnection() as HttpURLConnection

@@ -193,6 +193,37 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         notifyIdleSoon()
     }
 
+    // ---------------------------------------------------------------- companion speech (v0.11)
+
+    /** Set while a companion's own audio plays (the French instructor); called once when it ends. */
+    private var companionSpeakDone: ((String?) -> Unit)? = null
+
+    override fun speakFrench(text: String, france: Boolean, rate: Float, done: (String?) -> Unit) {
+        if (closing || !running) return done("Stopped")
+        speaker?.stop()
+        companionSpeakDone = done
+        setState(BubbleState.THINKING) // until the audio actually starts (onSpeechStart)
+        val sp = speaker
+        val err = if (sp == null) "No speaker" else sp.speak(text, france, rate)
+        if (err != null && companionSpeakDone === done) {
+            companionSpeakDone = null
+            setState(BubbleState.IDLE)
+            done(err)
+        }
+    }
+
+    override fun stopSpeaking() {
+        speaker?.stop()
+    }
+
+    private fun finishCompanionSpeech(error: String?): Boolean {
+        val cb = companionSpeakDone ?: return false
+        companionSpeakDone = null
+        if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) setState(BubbleState.IDLE)
+        cb(error)
+        return true
+    }
+
     override fun isIdleWith(c: CompanionModule): Boolean =
         isAlive() && ::active.isInitialized && active.id == c.id && state == BubbleState.IDLE &&
             companionCard == null && !cardShown && !fanOpen()
@@ -815,6 +846,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     ) {
         this.translationMs = translationMs
         lastFrench = french
+        runCatching { TranslationLog.add(this, source, french, language) } // v0.11: for the instructor's Review
         val lines = listOf(
             if (endedEarly) "(stopped on silence)" else "",
             Spend.warningLine(this),
@@ -853,12 +885,14 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     override fun onSpeechDone() {
+        if (finishCompanionSpeech(null)) return
         if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) {
             setState(if (cardShown) BubbleState.DONE else BubbleState.IDLE)
         }
     }
 
     override fun onSpeechFailed(message: String) {
+        if (finishCompanionSpeech(message)) return
         if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) setState(BubbleState.DONE)
         val french = lastFrench ?: return
         showCard(lastEnglish, "$french\n⚠ $message", timingLine(null), error = false, words = wordCard)
@@ -902,8 +936,10 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         cardTimings.text = timings
         cardTimings.visibility = if (timings.isEmpty()) View.GONE else View.VISIBLE
         if (words != null) renderHighlights()
-        cardClose.visibility = if (error) View.VISIBLE else View.GONE
-        cardColumn.setPadding(dp(14), dp(10), if (error) dp(44) else dp(14), dp(10))
+        // v0.11: translation cards stay until their ✕ (idea 2026-12-01); errors still fade.
+        cardSticky = !error
+        cardClose.visibility = View.VISIBLE
+        cardColumn.setPadding(dp(14), dp(10), dp(44), dp(10))
 
         positionCard()
         c.animate().cancel()
@@ -1007,8 +1043,12 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         }
     }
 
+    /** v0.11: true while a translation card is up (it stays until ✕, a new tap or a switch). */
+    private var cardSticky = false
+
     private fun scheduleExploreFade() {
         main.removeCallbacks(fadeCard)
+        if (cardSticky) return
         main.postDelayed(fadeCard, CARD_EXPLORE_MS)
     }
 
@@ -1099,6 +1139,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
 
     private fun scheduleCardFade() {
         main.removeCallbacks(fadeCard)
+        if (cardSticky) return
         main.postDelayed(fadeCard, CARD_VISIBLE_MS)
     }
 
