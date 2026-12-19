@@ -80,6 +80,29 @@ object Translator {
         }.start()
     }
 
+    /**
+     * v0.12: one short tip on how to say [word] (only when Tip is tapped). It's general advice for
+     * that word: Claude never hears the recording. The Portuguese translator answers in Portuguese.
+     */
+    fun tipAsync(context: Context, word: String, phrase: String, language: String, done: (Result<String>) -> Unit) {
+        val app = context.applicationContext
+        val lang = sourceName(language)
+        val system = "You coach Canadian French pronunciation for a learner whose reference language is $lang. " +
+            "You are given one French word and the phrase it's in. Say how to pronounce that word: first a simple " +
+            "respelling a $lang speaker can read aloud, then the one sound most likely to go wrong, compared with a " +
+            "$lang sound when a close one exists, and any silent letters or liaison that apply in this phrase. " +
+            "You have not heard the learner, so never claim what they did wrong. Reply in $lang, plain text, " +
+            "at most 2 short sentences."
+        Thread {
+            val result = runCatching {
+                Usage.withAction("pronunciation_tip") {
+                    call(app, feature(language), system, "Word: $word\nPhrase: $phrase", maxTokens = 200)
+                }
+            }
+            main.post { done(result) }
+        }.start()
+    }
+
     private val pairRegex = Regex("""\[\s*(\d+)\s*,\s*\[([\d\s,]*)\]""")
 
     /** Reads every complete [french,[source...]] pair, even if the JSON was cut off or wrapped. */

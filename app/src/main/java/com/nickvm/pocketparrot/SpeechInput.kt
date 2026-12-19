@@ -72,9 +72,13 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
 
     val engineName: String get() = engine.label
 
+    /** v0.12: end at the first pause after some speech (the translators' "Try it"), not only on a tap. */
+    private var stopOnPause = false
+
     /** Start listening in [language] ("en", "pt" or "fr"). */
-    fun start(language: String) {
+    fun start(language: String, oneShot: Boolean = false) {
         cancel()
+        stopOnPause = oneShot
         lang = language
         engines = enginesFor(language)
         engineIndex = engines.indexOfFirst { it.label == Prefs.speechEngine(context, language) }.coerceAtLeast(0)
@@ -162,7 +166,7 @@ class SpeechInput(private val context: Context, private val callback: Callback) 
         if (text.isNotBlank()) segments += text.trim()
         lastPartial = ""
         recognizerActive = false
-        if (stopRequested) {
+        if (stopRequested || (stopOnPause && collected().isNotEmpty())) {
             finish(endedEarly = false)
         } else {
             main.removeCallbacks(restart)

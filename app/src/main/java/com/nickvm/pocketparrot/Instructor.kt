@@ -887,12 +887,17 @@ private object Review {
                 it.optString("fix"), it.optString("why") + (it.optString("from").takeIf { f -> f in setOf("PT", "EN", "ES") }?.let { f -> " · from $f" } ?: ""),
                 it.optString("fix"))
         }
+        // v0.12: words missed twice in the translators' "Try it".
+        val weak = WeakWords.forReview(c).map {
+            val w = it.optString("word"); val phrase = it.optString("phrase")
+            ReviewItem("W:" + it.optString("id"), "Pronunciation", "Say it aloud: « $w »", phrase, "Then tap ▶ to compare.", "$w. $phrase")
+        }
         val translations = TranslationLog.recent(c, 40).map {
             val lang = if (it.optString("language") == "pt") "Português" else "English"
             ReviewItem("T:" + it.optString("id"), "From your translators ($lang)", it.optString("source"), it.optString("french"), "", it.optString("french"))
         }
         val phrases = PHRASES.mapIndexed { i, (en, fr) -> ReviewItem("P:$i", "Phrase bank", en, fr, "", fr.substringBefore(" / ")) }
-        return ledger + translations + phrases
+        return ledger + weak + translations + phrases
     }
 
     fun session(c: Context): List<ReviewItem> {

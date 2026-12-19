@@ -41,6 +41,8 @@ class MainActivity : Activity(), Speaker.Listener {
     private lateinit var waitingLine: TextView
     private lateinit var retryButton: Button
     private lateinit var captureLine: TextView
+    private lateinit var azureResult: TextView
+    private lateinit var azureUsage: TextView
     private lateinit var speaker: Speaker
     private val permissionRows = mutableListOf<PermissionRow>()
 
@@ -141,6 +143,48 @@ class MainActivity : Activity(), Speaker.Listener {
         col.addView(text("You can also hold the bubble and slide onto another companion.", 12f))
         col.addView(toggle("Text only (no audio)", Prefs.textOnly(this)) { Prefs.setTextOnly(this, it) })
         col.addView(toggle("Show timings", Prefs.showTimings(this)) { Prefs.setShowTimings(this, it) })
+
+        // v0.12: pronunciation check on the translation cards
+        col.addView(header("Pronunciation check (Azure)"))
+        col.addView(
+            text(
+                "After a translation, tap 🎤 Try it on the card and say the French. Azure scores each word and the words turn " +
+                    "green, amber or red. Your recording goes to Microsoft for scoring; on the phone it's kept in memory only " +
+                    "while the card is open. Without a key, the phone's own speech recognition checks which words it understood.",
+                13f
+            )
+        )
+        col.addView(EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "Azure Speech key (KEY 1)"
+            contentDescription = "Azure Speech key"
+            isSingleLine = true
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            setText(AzureSpeech.key(this@MainActivity))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) { AzureSpeech.setKey(this@MainActivity, s?.toString().orEmpty()) }
+            })
+        })
+        col.addView(EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            hint = "Azure region (${AzureSpeech.DEFAULT_REGION})"
+            contentDescription = "Azure region"
+            isSingleLine = true
+            setText(AzureSpeech.region(this@MainActivity))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) { AzureSpeech.setRegion(this@MainActivity, s?.toString().orEmpty()) }
+            })
+        })
+        col.addView(text("Both are on your Speech resource's Keys and Endpoint page. The key is stored encrypted on this phone.", 12f))
+        col.addView(button("Test Azure scoring") { testAzure() })
+        azureResult = text("", 15f)
+        col.addView(azureResult)
+        azureUsage = text("", 14f)
+        col.addView(azureUsage)
 
         // Claude note taker (v0.6): files spoken ideas into the private repo nickvmprojects/ideas
         col.addView(header("Claude note taker"))
@@ -336,6 +380,7 @@ class MainActivity : Activity(), Speaker.Listener {
         companionButton.text = "Companion: " + Crew.active(this).label + "  ·  tap to switch"
         refreshSpend()
         refreshWaiting()
+        if (::azureUsage.isInitialized) azureUsage.text = AzureSpeech.usageLine(this)
         if (::captureLine.isInitialized) {
             val on = CaptureService.enabled(this)
             captureLine.text = if (on) "Screenshot capture: on ✓" else "Screenshot capture: off"
@@ -373,6 +418,32 @@ class MainActivity : Activity(), Speaker.Listener {
             }.onFailure {
                 testResult.text = "✗ ${it.message}"
             }
+        }
+    }
+
+    /** v0.12: has the phone's French voice say a phrase and Azure score it, so the whole path is checked. */
+    private fun testAzure() {
+        if (!AzureSpeech.configured(this)) {
+            azureResult.text = "✗ Paste your Azure key first."
+            return
+        }
+        azureResult.text = "Checking…"
+        val phrase = "Bonjour, comment ça va ?"
+        speaker.render(phrase) { bytes ->
+            val pcm = bytes?.let { b -> runCatching { Wav.to16k(b) }.getOrNull() }
+            if (pcm == null) {
+                azureResult.text = "✗ The phone's French voice isn't ready. Wait a moment and tap again."
+                return@render
+            }
+            val app = applicationContext
+            Thread {
+                val r = runCatching { AzureSpeech.assess(app, Wav.encode(pcm), pcm.size.toDouble() / Wav.RATE, phrase) }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    azureResult.text = r.fold({ "✓ Azure scored ${it.size} words in Canadian French" }, { "✗ ${it.message}" })
+                    azureUsage.text = AzureSpeech.usageLine(this)
+                }
+            }.start()
         }
     }
 

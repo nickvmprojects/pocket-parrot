@@ -30,6 +30,8 @@ import android.widget.ImageView
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.UnderlineSpan
 import android.widget.Magnifier
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -68,6 +70,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         private const val NOTIFICATION_ID = 1
         private const val CARD_VISIBLE_MS = 8_000L
         private const val CARD_EXPLORE_MS = 15_000L
+        private const val SLOW_RATE = 0.6f     // a word tapped after a try
+        private const val MAX_TRY_WORDS = 60   // the scorer takes at most 30 s of audio
         private const val SELECTED_BG = 0xE6F9A825.toInt()
         private const val RELATED_BG = 0x99F9A825.toInt()
         private const val RECOGNIZER_WATCHDOG_MS = 6_000L
@@ -114,7 +118,25 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         var selFrench: IntRange? = null   // continuous run of French tokens
         var selSource: IntRange? = null   // continuous run of source tokens
         var baseTimings = ""
+
+        // v0.12: the last try at saying it
+        var grades: Map<Int, Grade> = emptyMap() // French token -> colour
+        var verdict = ""
+        var verdictColor = CardKit.SOFT
+        var recording: ByteArray? = null         // in memory only, gone with the card
+        var weakest = ""                         // the word Tip explains
+        var tip = ""
+        var tipLoading = false
     }
+
+    /** v0.12: a try in progress. [recorder] is null when the phone's recognizer does the check. */
+    private class PhraseTry(val wc: WordCard, val recorder: PhraseRecorder?)
+
+    private var phraseTry: PhraseTry? = null
+    private var thenSayIt = false // "Hear me": after the recording, play the correct version
+    private lateinit var cardVerdict: TextView
+    private lateinit var cardTip: TextView
+    private lateinit var cardActions: LinearLayout
 
     private var wordCard: WordCard? = null
     private var awaitingRecognition = false
@@ -388,12 +410,18 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(4), 0, 0)
         }
+        cardVerdict = CardKit.text(this, 15f, CardKit.SOFT, bold = true).apply { setPadding(0, dp(6), 0, 0) }
+        cardTip = CardKit.text(this, 14f, CardKit.SOFT).apply { setPadding(0, dp(4), 0, 0) }
+        cardActions = CardKit.row(this).apply { setPadding(0, dp(8), 0, 0) }
         cardColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(10))
             addView(cardEnglish)
             addView(cardFrench)
+            addView(cardVerdict)
             addView(cardTimings)
+            addView(cardTip)
+            addView(cardActions)
         }
         // v0.7: ✕ to close an error card right away (single tap: closing can't do harm).
         cardClose = closeButton { hideCard() }
@@ -749,6 +777,11 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         when (state) {
             BubbleState.IDLE, BubbleState.DONE, BubbleState.ERROR -> startListening()
             BubbleState.LISTENING -> {
+                phraseTry?.recorder?.let { r -> // v0.12: tap = done saying the phrase
+                    setState(BubbleState.THINKING)
+                    r.stop()
+                    return
+                }
                 // Second tap: stop and translate.
                 tStopTap = SystemClock.elapsedRealtime()
                 awaitingRecognition = true
@@ -757,7 +790,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
                 main.postDelayed(recognizerWatchdog, RECOGNIZER_WATCHDOG_MS)
             }
             BubbleState.THINKING -> Unit // busy; ignore
-            BubbleState.SPEAKING -> speaker?.stop()
+            BubbleState.SPEAKING -> { thenSayIt = false; speaker?.stop() }
         }
     }
 
@@ -808,7 +841,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         if (awaitingRecognition) {
             awaitingRecognition = false
             speech?.cancel()
-            showError("The speech recognizer didn't answer. Try again.")
+            if (phraseTry != null) tryFailed("The speech recognizer didn't answer. Try again.")
+            else showError("The speech recognizer didn't answer. Try again.")
         }
     }
 
@@ -823,6 +857,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     override fun onNothingHeard() {
         main.removeCallbacks(recognizerWatchdog)
         awaitingRecognition = false
+        if (phraseTry != null) return tryFailed("Didn't hear anything. Try again, a bit louder.")
         if (state == BubbleState.LISTENING) setState(BubbleState.IDLE)
         bubble?.announceForAccessibility("Stopped listening: didn't hear anything")
         if (companionCard != null) active.onListeningEnded(this)
@@ -833,6 +868,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         main.removeCallbacks(recognizerWatchdog)
         awaitingRecognition = false
         if (state != BubbleState.LISTENING && state != BubbleState.THINKING) return
+        phraseTry?.let { return phoneChecked(it, text) }
         val now = SystemClock.elapsedRealtime()
         if (endedEarly || tStopTap == 0L) tStopTap = now // recognizer stopped on its own
         recognitionMs = now - tStopTap
@@ -868,6 +904,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     override fun onSpeechError(code: Int, message: String) {
         main.removeCallbacks(recognizerWatchdog)
         awaitingRecognition = false
+        if (phraseTry != null) return tryFailed(message)
         if (companionCard != null) { // v0.9: a follow-up listen; the companion card stays, no translator card on top
             setState(BubbleState.DONE)
             bubble?.announceForAccessibility(message)
@@ -886,6 +923,13 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
 
     override fun onSpeechDone() {
         if (finishCompanionSpeech(null)) return
+        if (thenSayIt) { // v0.12 "Hear me": your recording ended, now the correct version
+            thenSayIt = false
+            val wc = wordCard
+            main.postDelayed({
+                if (wordCard === wc && cardShown && state == BubbleState.DONE) replay()
+            }, 350)
+        }
         if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) {
             setState(if (cardShown) BubbleState.DONE else BubbleState.IDLE)
         }
@@ -893,6 +937,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
 
     override fun onSpeechFailed(message: String) {
         if (finishCompanionSpeech(message)) return
+        thenSayIt = false
         if (state == BubbleState.SPEAKING || state == BubbleState.THINKING) setState(BubbleState.DONE)
         val french = lastFrench ?: return
         showCard(lastEnglish, "$french\n⚠ $message", timingLine(null), error = false, words = wordCard)
@@ -911,6 +956,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     private fun replay() {
         val french = lastFrench ?: return
         if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return
+        thenSayIt = false
         speaker?.stop()
         tStopTap = 0L
         speaker?.speak(french) // onSpeechStart switches the face to speaking
@@ -936,6 +982,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         cardTimings.text = timings
         cardTimings.visibility = if (timings.isEmpty()) View.GONE else View.VISIBLE
         if (words != null) renderHighlights()
+        renderTry()
         // v0.11: translation cards stay until their ✕ (idea 2026-12-01); errors still fade.
         cardSticky = !error
         cardClose.visibility = View.VISIBLE
@@ -950,6 +997,220 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
             runCatching { wm.addView(c, cardParams); cardShown = true }
         }
         scheduleCardFade()
+    }
+
+    // ---------------------------------------------------------------- try to say it (v0.12)
+
+    /** Verdict, tip and buttons under the translation. Nothing on error cards. */
+    private fun renderTry() {
+        val wc = wordCard
+        cardActions.removeAllViews()
+        cardVerdict.text = wc?.verdict.orEmpty()
+        cardVerdict.setTextColor(wc?.verdictColor ?: CardKit.SOFT)
+        cardVerdict.visibility = if (cardVerdict.text.isEmpty()) View.GONE else View.VISIBLE
+        cardTip.text = if (wc?.tipLoading == true) "…" else wc?.tip.orEmpty()
+        cardTip.visibility = if (cardTip.text.isEmpty()) View.GONE else View.VISIBLE
+        if (wc == null || wc.frenchTokens.isEmpty() || wc.frenchTokens.size > MAX_TRY_WORDS) {
+            cardActions.visibility = View.GONE
+            return
+        }
+        cardActions.visibility = View.VISIBLE
+        val running = phraseTry?.wc === wc
+        fun add(label: String, description: String, primary: Boolean, action: () -> Unit) {
+            val v = CardKit.pill(this, label, description, primary)
+            v.setOnClickListener { if (wordCard === wc && cardShown) action() }
+            cardActions.addView(CardKit.spaced(v, this, 6))
+        }
+        if (running) {
+            if (state == BubbleState.LISTENING) add("Done", "Done speaking", true) { onBubbleTap() }
+            else cardActions.visibility = View.GONE
+            return
+        }
+        if (wc.grades.isEmpty()) {
+            add("🎤 Try it", "Try saying it in French", true) { startTry(wc) }
+        } else {
+            add("Try again", "Try saying it again", true) { startTry(wc) }
+            if (wc.recording != null) add("Hear me", "Hear your recording, then the correct version", false) { hearMe(wc) }
+            if (wc.weakest.isNotEmpty() && wc.tip.isEmpty() && !wc.tipLoading) {
+                add("Tip", "How to say ${wc.weakest}", false) { fetchTip(wc) }
+            }
+        }
+    }
+
+    /** Redraws the card in place and keeps it clear of the screen edge as it grows. */
+    private fun refreshTryCard() {
+        val c = card ?: return
+        if (!cardShown) return
+        renderHighlights()
+        renderTry()
+        c.post {
+            if (!cardShown) return@post
+            positionCard(cardParams, c.height)
+            runCatching { wm.updateViewLayout(c, cardParams) }
+        }
+    }
+
+    private fun startTry(wc: WordCard) {
+        if (closing || phraseTry != null) return
+        if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return
+        thenSayIt = false
+        speaker?.stop()
+        val mode = getSystemService(AudioManager::class.java).mode
+        val blocked = when {
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
+                "Microphone permission is off. Open Pocket Parrot to grant it."
+            mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION -> "Mic is busy (call in progress)"
+            else -> null
+        }
+        if (blocked != null) {
+            wc.verdict = blocked
+            wc.verdictColor = CardKit.RED
+            return refreshTryCard()
+        }
+        wc.grades = emptyMap()
+        wc.recording = null
+        wc.weakest = ""
+        wc.tip = ""
+        wc.tipLoading = false
+        wc.selFrench = null
+        wc.selSource = null
+        wc.verdict = "Listening… say the French"
+        wc.verdictColor = CardKit.GREEN
+        awaitingRecognition = false
+        tStopTap = 0L
+        // Azure when it's set up and reachable; otherwise the phone's own recognizer.
+        val azure = AzureSpeech.configured(this) && !AzureSpeech.freeUsedUp(this) && Ideas.online(this)
+        if (azure) {
+            lateinit var t: PhraseTry
+            val recorder = PhraseRecorder(this) { r -> if (phraseTry === t) recorded(t, r) }
+            t = PhraseTry(wc, recorder)
+            phraseTry = t
+            setState(BubbleState.LISTENING)
+            recorder.start()
+        } else {
+            phraseTry = PhraseTry(wc, null)
+            setState(BubbleState.LISTENING)
+            speech?.start("fr", oneShot = true)
+        }
+        refreshTryCard()
+    }
+
+    private fun recorded(t: PhraseTry, r: PhraseRecorder.Result) {
+        val wav = r.wav ?: return tryFailed(r.problem)
+        setState(BubbleState.THINKING)
+        t.wc.verdict = "Checking…"
+        t.wc.verdictColor = CardKit.SOFT
+        refreshTryCard()
+        val app = applicationContext
+        Thread {
+            val result = runCatching { AzureSpeech.assess(app, wav, r.seconds, t.wc.french) }
+            main.post {
+                if (phraseTry !== t || closing || !running) return@post // card closed meanwhile
+                result.onSuccess { words ->
+                    t.wc.recording = wav
+                    tryScored(t, PronounceScore.fromScored(t.wc.frenchTokens, words), byPhone = false)
+                }.onFailure { tryFailed(it.message ?: "Couldn't check that. Try again.") }
+            }
+        }.start()
+    }
+
+    private fun phoneChecked(t: PhraseTry, text: String) =
+        tryScored(t, PronounceScore.fromTranscript(t.wc.frenchTokens, Words.french(text)), byPhone = true)
+
+    private fun tryScored(t: PhraseTry, scores: Map<Int, Double>, byPhone: Boolean) {
+        val wc = t.wc
+        if (scores.isEmpty()) return tryFailed("Didn't catch that. Try again.")
+        phraseTry = null
+        wc.grades = scores.mapValues { PronounceScore.gradeOf(it.value) }
+        val overall = PronounceScore.verdict(wc.grades.values)
+        wc.verdict = when (overall) {
+            Grade.GOOD -> "Clear ✓"
+            Grade.ALMOST -> "Almost"
+            Grade.MISS -> "Try again"
+        } + if (byPhone) " · checked by the phone (words, not accent)" else ""
+        wc.verdictColor = colorOf(overall)
+        scores.minByOrNull { it.value }?.let { (i, _) ->
+            wc.weakest = if (wc.grades[i] == Grade.GOOD) "" else PronounceScore.spokenWord(wc.frenchTokens, i)
+        }
+        // The phone often drops tiny words ("ne", "le") by itself: don't count those as misses.
+        val minLetters = if (byPhone) 4 else 2
+        wc.grades.filterValues { it == Grade.MISS }.keys
+            .map { PronounceScore.spokenWord(wc.frenchTokens, it) }.distinct()
+            .filter { PronounceScore.letters(it).length >= minLetters }
+            .forEach { w -> runCatching { WeakWords.miss(this, w, wc.french) } }
+        setState(BubbleState.DONE)
+        haptic(confirm = overall == Grade.GOOD)
+        bubble?.announceForAccessibility(
+            wc.verdict + wc.grades.filterValues { it != Grade.GOOD }.keys
+                .map { wc.frenchTokens[it].text }.let { if (it.isEmpty()) "" else ". Practise: " + it.joinToString(", ") }
+        )
+        refreshTryCard()
+    }
+
+    /** The try didn't work: say so on the card and keep the translation. */
+    private fun tryFailed(message: String) {
+        val t = phraseTry ?: return
+        phraseTry = null
+        t.wc.verdict = message
+        t.wc.verdictColor = CardKit.AMBER
+        setState(BubbleState.DONE)
+        bubble?.announceForAccessibility(message)
+        refreshTryCard()
+    }
+
+    /** The card is going away: stop the mic and forget the recording. */
+    private fun cancelTry() {
+        thenSayIt = false
+        wordCard?.recording = null
+        val t = phraseTry ?: return
+        phraseTry = null
+        main.removeCallbacks(recognizerWatchdog)
+        awaitingRecognition = false
+        if (t.recorder != null) t.recorder.cancel() else speech?.cancel()
+        if (state == BubbleState.LISTENING || state == BubbleState.THINKING) setState(BubbleState.IDLE)
+    }
+
+    /** Your recording, then the correct version. */
+    private fun hearMe(wc: WordCard) {
+        val wav = wc.recording ?: return
+        if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return
+        thenSayIt = false
+        speaker?.stop()
+        tStopTap = 0L
+        thenSayIt = true
+        speaker?.playRecording(wav)?.let { err ->
+            thenSayIt = false
+            wc.baseTimings = "⚠ $err"
+            refreshTryCard()
+        }
+    }
+
+    /** After a try, tapping a French word says it slowly. */
+    private fun sayWord(wc: WordCard, index: Int) {
+        if (state == BubbleState.LISTENING || state == BubbleState.THINKING) return
+        thenSayIt = false
+        speaker?.stop()
+        tStopTap = 0L
+        speaker?.speak(PronounceScore.spokenWord(wc.frenchTokens, index), rate = SLOW_RATE)
+    }
+
+    private fun fetchTip(wc: WordCard) {
+        val word = wc.weakest
+        if (word.isEmpty() || wc.tipLoading) return
+        wc.tipLoading = true
+        refreshTryCard()
+        Translator.tipAsync(this, word, wc.french, wc.language) { r ->
+            if (wc.weakest != word || !wc.tipLoading) return@tipAsync // a new try started meanwhile
+            wc.tipLoading = false
+            r.onSuccess { wc.tip = "« $word »: $it" }.onFailure { wc.baseTimings = "Couldn't get a tip: ${it.message}" }
+            if (wordCard === wc && cardShown) refreshTryCard()
+        }
+    }
+
+    private fun colorOf(g: Grade) = when (g) {
+        Grade.GOOD -> CardKit.GREEN
+        Grade.ALMOST -> CardKit.AMBER
+        Grade.MISS -> CardKit.RED
     }
 
     // ---------------------------------------------------------------- tap a word (v0.3)
@@ -1023,8 +1284,13 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
                         wc == null || anchor < 0 -> replay()
                         else -> {
                             val same = (if (french) wc.selFrench else wc.selSource) == anchor..anchor
-                            select(wc, if (same) null else anchor..anchor)
-                            onSelectionDone(wc)
+                            if (french && wc.grades.isNotEmpty()) { // v0.12: after a try, hear the word
+                                select(wc, anchor..anchor)
+                                sayWord(wc, anchor)
+                            } else {
+                                select(wc, if (same) null else anchor..anchor)
+                                onSelectionDone(wc)
+                            }
                         }
                     }
                     dragging = false
@@ -1080,7 +1346,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         val sourceRel = frenchSel.flatMap { links?.get(it).orEmpty() }.toSet()
         val frenchRel = links?.filterValues { srcs -> srcs.any { it in sourceSel } }?.keys.orEmpty()
 
-        cardFrench.text = highlight(cardFrench.text.toString(), wc.frenchTokens, frenchSel, frenchRel)
+        cardFrench.text = highlight(cardFrench.text.toString(), wc.frenchTokens, frenchSel, frenchRel, wc.grades)
         cardEnglish.text = highlight(cardEnglish.text.toString(), wc.sourceTokens, sourceSel, sourceRel)
 
         val anySel = wc.selFrench != null || wc.selSource != null
@@ -1096,12 +1362,22 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         cardTimings.visibility = if (status.isEmpty()) View.GONE else View.VISIBLE
     }
 
-    private fun highlight(text: String, tokens: List<Token>, selected: Set<Int>, related: Set<Int>): CharSequence {
-        if (selected.isEmpty() && related.isEmpty()) return text
+    private fun highlight(
+        text: String, tokens: List<Token>, selected: Set<Int>, related: Set<Int>, grades: Map<Int, Grade> = emptyMap(),
+    ): CharSequence {
+        if (selected.isEmpty() && related.isEmpty() && grades.isEmpty()) return text
         val sp = SpannableString(text)
         fun mark(i: Int, color: Int) {
             val t = tokens.getOrNull(i) ?: return
             if (t.end <= text.length) sp.setSpan(BackgroundColorSpan(color), t.start, t.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        grades.forEach { (i, g) ->
+            val t = tokens.getOrNull(i)
+            // A selected word keeps white text: its colour wouldn't show on the highlight.
+            if (t == null || t.end > text.length || i in selected) return@forEach
+            sp.setSpan(ForegroundColorSpan(colorOf(g)), t.start, t.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            // Red words are underlined too, so they don't rely on colour alone.
+            if (g == Grade.MISS) sp.setSpan(UnderlineSpan(), t.start, t.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         related.forEach { mark(it, RELATED_BG) }
         selected.forEach { mark(it, SELECTED_BG) }
@@ -1150,6 +1426,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
     }
 
     private fun removeCard() {
+        cancelTry()
         val c = card ?: return
         if (!cardShown) return
         runCatching { wm.removeView(c) }

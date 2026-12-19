@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
@@ -83,16 +84,16 @@ class Speaker(context: Context, private val listener: Listener) {
             override fun onStart(utteranceId: String?) {}
 
             override fun onDone(utteranceId: String?) {
-                main.post { if (utteranceId == currentId) play() }
+                main.post { if (!rendered(utteranceId, true) && utteranceId == currentId) play() }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                main.post { if (utteranceId == currentId) fail("Couldn't create the French audio") }
+                main.post { if (!rendered(utteranceId, false) && utteranceId == currentId) fail("Couldn't create the French audio") }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                main.post { if (utteranceId == currentId) fail("Couldn't create the French audio (TTS error $errorCode)") }
+                main.post { if (!rendered(utteranceId, false) && utteranceId == currentId) fail("Couldn't create the French audio (TTS error $errorCode)") }
             }
         })
         ready = true
@@ -165,13 +166,60 @@ class Speaker(context: Context, private val listener: Listener) {
         return null
     }
 
-    private fun play() {
+    // ---- v0.12
+
+    private var renderId: String? = null
+    private var renderDone: ((ByteArray?) -> Unit)? = null
+    private val renderFile = File(app.cacheDir, "pocket-parrot-test.wav")
+
+    /** Creates the audio for [text] without playing it (the Azure test in Settings). Null = failed. */
+    fun render(text: String, done: (ByteArray?) -> Unit) {
+        if (!ready || renderDone != null) return done(null)
+        val id = "render-" + SystemClock.uptimeMillis()
+        renderId = id
+        renderDone = done
+        renderFile.delete()
+        if (tts.synthesizeToFile(text, Bundle(), renderFile, id) != TextToSpeech.SUCCESS) rendered(id, false)
+    }
+
+    private fun rendered(id: String?, ok: Boolean): Boolean {
+        if (id == null || id != renderId) return false
+        val cb = renderDone
+        renderId = null
+        renderDone = null
+        val bytes = if (ok) runCatching { renderFile.readBytes() }.getOrNull() else null
+        renderFile.delete()
+        cb?.invoke(bytes)
+        return true
+    }
+
+    /** Plays a recording held in memory ("Hear me"). Same callbacks and focus as [speak]. */
+    fun playRecording(wav: ByteArray): String? {
+        stop()
+        if (audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+            return "Audio is busy (couldn't get audio focus)"
+        }
+        speaking = true
+        play(object : MediaDataSource() {
+            override fun getSize() = wav.size.toLong()
+            override fun close() {}
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                if (position >= wav.size) return -1
+                val n = minOf(size, wav.size - position.toInt())
+                System.arraycopy(wav, position.toInt(), buffer, offset, n)
+                return n
+            }
+        })
+        return null
+    }
+
+    private fun play(recording: MediaDataSource? = null) {
         if (!speaking) return
         val mp = MediaPlayer()
         player = mp
         try {
             mp.setAudioAttributes(attributes)
-            mp.setDataSource(wavFile.path)
+            if (recording != null) mp.setDataSource(recording) else mp.setDataSource(wavFile.path)
             mp.setOnPreparedListener {
                 if (player === it) {
                     it.start()
