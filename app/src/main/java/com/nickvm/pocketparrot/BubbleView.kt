@@ -142,6 +142,36 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
         updateDescription()
     }
 
+    /** v0.13: small text pill at the bottom, e.g. the auto-clicker's count and time left. */
+    var caption: String? = null
+        set(v) {
+            if (field == v) return
+            field = v
+            invalidate()
+        }
+    private val captionBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE6202124.toInt() }
+    private val captionText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt(); textAlign = Paint.Align.CENTER; isFakeBoldText = true
+    }
+
+    private fun drawCaption(canvas: Canvas, w: Float, h: Float, s: String) {
+        captionText.textSize = dp(12f)
+        val maxW = w - dp(10f)
+        val tw = captionText.measureText(s)
+        if (tw > maxW) captionText.textSize *= maxW / tw
+        val half = minOf(tw, maxW) / 2 + dp(5f)
+        val top = h - dp(17f)
+        canvas.drawRoundRect(w / 2 - half, top, w / 2 + half, h, dp(8f), dp(8f), captionBg)
+        canvas.drawText(s, w / 2, (top + h) / 2 - (captionText.descent() + captionText.ascent()) / 2, captionText)
+    }
+
+    /** v0.13: one frame for [ms], then idle again (only while idle). */
+    fun flash(name: String, ms: Long) {
+        if (isPoofing || state != BubbleState.IDLE || name !in frames) return
+        show(name)
+        frameHandler.postDelayed({ if (state == BubbleState.IDLE) show("idle") }, ms)
+    }
+
     private fun updateDescription() {
         contentDescription = "Pocket Parrot, " + companion.label + ": " +
             (if (notHearing && state == BubbleState.LISTENING) "listening, can't hear you" else state.name.lowercase())
@@ -301,6 +331,7 @@ class BubbleView(context: Context, companion: CompanionModule) : View(context) {
             canvas.drawArc(cx - r * 0.55f, cy - r * 0.45f, cx + r * 0.55f, cy + r * 0.35f, 20f, 140f, false, micStroke)
             canvas.drawLine(cx, cy + r * 0.35f, cx, cy + r * 0.6f, micStroke)
         }
+        caption?.let { drawCaption(canvas, w, h, it) }
 
     }
 }

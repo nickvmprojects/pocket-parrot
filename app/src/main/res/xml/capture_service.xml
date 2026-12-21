@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v0.10: Screenshots companion. Takes a screenshot only when Nicholas taps Capture; no events, reads nothing. -->
+<!-- v0.10: Screenshots companion. Takes a screenshot only when Nicholas taps Capture.
+     v0.13: taps a spot for the auto-clicker; window events only say which app is in front, so it can stop. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/capture_service_description"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:notificationTimeout="100"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:notificationTimeout="0"
+    android:canPerformGestures="true"
     android:canRetrieveWindowContent="false"
     android:canTakeScreenshot="true" />

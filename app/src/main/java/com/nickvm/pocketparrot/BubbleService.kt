@@ -246,6 +246,18 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         return true
     }
 
+    // v0.13: small bubble hooks for the auto-clicker
+    override fun bubbleBounds(): Rect? {
+        val b = bubble ?: return null
+        val at = IntArray(2)
+        b.getLocationOnScreen(at)
+        return Rect(at[0], at[1], at[0] + bubbleSize, at[1] + bubbleSize)
+    }
+
+    override fun setCaption(text: String?) { bubble?.caption = text }
+    override fun flashFrame(name: String, ms: Long) { bubble?.flash(name, ms) }
+    override fun countBubbleTap() { registerTapAndCheckFastClose() }
+
     override fun isIdleWith(c: CompanionModule): Boolean =
         isAlive() && ::active.isInitialized && active.id == c.id && state == BubbleState.IDLE &&
             companionCard == null && !cardShown && !fanOpen()
@@ -454,6 +466,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         private var startY = 0
         private var dragging = false
         private var holdFired = false
+        private var downHandled = false // v0.13: the companion acted on contact (auto-clicker stop)
         private var swallow = false // this gesture only closed an open fan
 
         private val holdRunnable = Runnable {
@@ -476,7 +489,8 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
                     startX = bubbleParams.x; startY = bubbleParams.y
                     dragging = false
                     holdFired = false
-                    if (canSwitchCompanion()) main.postDelayed(holdRunnable, FAN_HOLD_MS)
+                    downHandled = active.onTouchDown(this@BubbleService)
+                    if (!downHandled && canSwitchCompanion()) main.postDelayed(holdRunnable, FAN_HOLD_MS)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (swallow) return true
@@ -515,7 +529,7 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
                         if (close) stopSelf() else snapToEdge()
                     } else {
                         v.performClick()
-                        if (!registerTapAndCheckFastClose()) onBubbleTap()
+                        if (!registerTapAndCheckFastClose() && !downHandled) onBubbleTap()
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -584,10 +598,14 @@ class BubbleService : Service(), SpeechInput.Callback, Speaker.Listener, Compani
         val bcx = bubbleParams.x + bubbleSize / 2
         val bcy = bubbleParams.y + bubbleSize / 2
         val towardLeft = bcx > s.width() / 2
-        // v0.10: with six others (seven in the crew) a wider ring and a tighter angle keep them apart.
         val many = others.size > 5
-        val radius = bubbleSize / 2 + dp(if (many) 26 else 12) + size / 2
-        val step = if (many) 40.0 else 50.0
+        // v0.13: eight others. Half a circle only (past ±95° they fall off the screen edge and pile up),
+        // with the ring just big enough that neighbours don't touch.
+        val step = if (many) 190.0 / (others.size - 1) else 50.0
+        val radius = if (many) maxOf(
+            bubbleSize / 2 + dp(26) + size / 2,
+            ((size + dp(4)) / (2 * sin(Math.toRadians(step / 2)))).roundToInt()
+        ) else bubbleSize / 2 + dp(12) + size / 2
         others.forEachIndexed { i, c ->
             // 0° points away from the edge; members spread above and below that line.
             val offset = Math.toRadians((i - (others.size - 1) / 2.0) * step)

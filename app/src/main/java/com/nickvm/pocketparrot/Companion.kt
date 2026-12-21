@@ -58,6 +58,11 @@ interface CompanionModule {
      * opens his page). Everyone else just takes over the bubble and waits for a tap.
      */
     val selectOpensTap: Boolean get() = false
+    /**
+     * v0.13: a finger just landed on the bubble. Return true if that already did the job (the
+     * auto-clicker stops on contact); the touch can still drag the bubble but won't count as a tap action.
+     */
+    fun onTouchDown(host: CompanionHost): Boolean = false
 
     companion object {
         const val LOOP_FRAME_MS = 130L
@@ -99,6 +104,14 @@ interface CompanionHost {
      */
     fun speakFrench(text: String, france: Boolean, rate: Float, done: (String?) -> Unit)
     fun stopSpeaking()
+    /** v0.13: where the bubble is, in screen pixels (null if it isn't showing). */
+    fun bubbleBounds(): android.graphics.Rect?
+    /** v0.13: small text pill over the bottom of the bubble (null = none). */
+    fun setCaption(text: String?)
+    /** v0.13: show one of the companion's frames for [ms], then go back to idle. */
+    fun flashFrame(name: String, ms: Long)
+    /** v0.13: count a tap on the bubble that another window received (7 fast taps close it). */
+    fun countBubbleTap()
 }
 
 /** Translator: speech in [inputLanguage] -> spoken Canadian French. */
@@ -158,6 +171,7 @@ object Crew {
         listOf(
             TranslatorCompanion.EN, TranslatorCompanion.PT, NoteTakerCompanion, ReviewerCompanion,
             JournalCompanion, QuestionsCompanion, ScreenshotsCompanion, InstructorCompanion,
+            ClickerCompanion,
         )
 
     fun get(id: String): CompanionModule = members.firstOrNull { it.id == id } ?: members.first()

@@ -124,7 +124,7 @@ class MainActivity : Activity(), Speaker.Listener {
                     "Hold the bubble to fan out the crew, slide onto a companion and let go: it takes over; tap it to talk " +
                     "(the blond kid translates English, the dark-haired kid translates Portuguese, the ginger kid with spiral glasses files ideas, " +
                     "the kid with two pairs of glasses reviews waiting ideas, Sage in the green tuque and scarf keeps your journal, " +
-                    "the kid with the big ? on his yellow tuque answers quick questions, and the chestnut-haired kid with the camera takes screenshots). Let go anywhere else to cancel. " +
+                    "the kid with the big ? on his yellow tuque answers quick questions, the chestnut-haired kid with the camera takes screenshots, and the silver-haired kid with the crosshair cap taps a spot for you, again and again). Let go anywhere else to cancel. " +
                     "While a Journal or Quick questions card is up, the bubble waits for it (Save/Discard, or ✕); the card moves with the bubble. " +
                     "To close: tap the bubble 7 times fast, drag it onto the ✕ at the bottom, or use Stop in the notification.",
                 13f
@@ -281,6 +281,18 @@ class MainActivity : Activity(), Speaker.Listener {
         })
         col.addView(text("Private repo for the screenshots. Your GitHub token needs Contents: read and write on it too.", 12f))
         col.addView(button("Review screenshots") { startActivity(Intent(this, ShotsActivity::class.java)) })
+
+        // v0.13: auto-clicker
+        col.addView(header("Auto-clicker"))
+        col.addView(
+            text(
+                "The kid with the crosshair cap: tap him, then tap a spot, and he keeps tapping it. Touch him to stop. " +
+                    "⚙ sets the interval, click limit and time limit. He also stops when you switch apps, open the notification shade, " +
+                    "turn the phone or lock the screen. He uses the same accessibility service as Screenshots (above). " +
+                    "Scrolling or typing while he runs is choppy: each tap interrupts your touch.",
+                13f
+            )
+        )
 
         // v0.9: questions log
         col.addView(header("Quick questions"))
